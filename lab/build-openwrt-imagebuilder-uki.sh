@@ -33,6 +33,18 @@ CONFIG_TARGET_armsr_armv8_DEVICE_generic=y'
     ;;
   *) printf 'unsupported ZBM_ARCH: %s\n' "${ZBM_ARCH}" >&2; exit 1 ;;
 esac
+# The boot environment's kernel: OpenWrt's (default) or, on aarch64, Proxmox
+# VE's own (ZBM_KERNEL=pve, lab/pve-kernel.sh) for machines only a newer
+# kernel drives (Snapdragon X2 laptops).
+ZBM_KERNEL="${ZBM_KERNEL:-openwrt}"
+case "${ZBM_KERNEL}" in
+  openwrt) ;;
+  pve)
+    [ "${ZBM_ARCH}" = aarch64 ] || { printf 'ZBM_KERNEL=pve is for ZBM_ARCH=aarch64\n' >&2; exit 1; }
+    INITRD_COMPRESS_DEFAULT=gzip    # the PVE kernel has the decompressors
+    ;;
+  *) printf 'unsupported ZBM_KERNEL: %s\n' "${ZBM_KERNEL}" >&2; exit 1 ;;
+esac
 
 OPENWRT_BASE_URL="${OPENWRT_BASE_URL:-https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${OWRT_TARGET}}"
 OPENWRT_IB_TARBALL="${OPENWRT_IB_TARBALL:-openwrt-imagebuilder-${OPENWRT_VERSION}-${OWRT_TARGET_DASH}.Linux-x86_64.tar.zst}"
@@ -46,7 +58,8 @@ CLEVIS_REF="${CLEVIS_REF:-v23}"
 CLEVIS_REPO="${CLEVIS_REPO:-https://github.com/latchset/clevis.git}"
 CLEVIS_DIR="${CLEVIS_DIR:-}"
 
-OPENZFS_REF="${OPENZFS_REF:-zfs-2.4.3}"
+# the PVE kernel brings its zfs.ko (7.3.5-1: 2.4.4-pve1); userspace matches it
+OPENZFS_REF="${OPENZFS_REF:-$([ "${ZBM_KERNEL}" = pve ] && echo zfs-2.4.4 || echo zfs-2.4.3)}"
 OPENZFS_REPO="${OPENZFS_REPO:-https://github.com/openzfs/zfs.git}"
 OPENZFS_DIR="${OPENZFS_DIR:-}"
 
@@ -59,10 +72,14 @@ JOBS="${JOBS:-${DEFAULT_JOBS}}"
 if [ "${ZBM_ARCH}" = x86_64 ]; then
   BUILDDIR="${BUILDDIR:-${TOPDIR}/dist/openwrt-imagebuilder-uki-build}"
 else
-  BUILDDIR="${BUILDDIR:-${TOPDIR}/dist/openwrt-imagebuilder-uki-build-${ZBM_ARCH}}"
+  BUILDDIR="${BUILDDIR:-${TOPDIR}/dist/openwrt-imagebuilder-uki-build-${ZBM_ARCH}$([ "${ZBM_KERNEL}" = pve ] && echo -pve)}"
 fi
 SRCDIR="${SRCDIR:-${BUILDDIR}/src}"
 OUTDIR="${OUTDIR:-${TOPDIR}/dist}"
+if [ "${ZBM_KERNEL}" = pve ]; then
+  . "${TOPDIR}/lab/pve-kernel.sh"
+  UKI="${UKI:-${OUTDIR}/vmlinuz-openwrt-${OPENWRT_VERSION}-${OWRT_TARGET_DASH}-pve-${PVE_KREL}-zbm-clevis-imagebuilder.efi}"
+fi
 UKI="${UKI:-${OUTDIR}/vmlinuz-openwrt-${OPENWRT_VERSION}-${OWRT_TARGET_DASH}-generic-zbm-clevis-imagebuilder.efi}"
 STUB="${STUB:-/usr/lib/systemd/boot/efi/${EFI_STUB_NAME}}"
 WORLD_REF="${WORLD_REF:-${TOPDIR}/lab/openwrt-current-world.txt}"
@@ -287,6 +304,10 @@ sdk_cross_prefix() {
 kernel_release() {
   local kbuild rel
 
+  if [ "${ZBM_KERNEL}" = pve ]; then
+    printf '%s' "${PVE_KREL}"
+    return 0
+  fi
   kbuild="$(find_sdk_kernel_dir)"
   [ -n "${kbuild}" ] || die "cannot locate SDK kernel build dir"
   if [ -r "${kbuild}/include/config/kernel.release" ]; then
@@ -513,10 +534,12 @@ build_openzfs() {
   [ -n "${target}" ] || die "cannot locate SDK target staging dir"
   [ -n "${toolchain}" ] || die "cannot locate SDK toolchain staging dir"
   [ -r "${kbuild}/Module.symvers" ] || die "SDK kernel lacks Module.symvers"
+  local zfs_config=all
+  [ "${ZBM_KERNEL}" != pve ] || zfs_config=user   # zfs.ko comes with the PVE kernel
 
   if [ "${OPENZFS_FORCE_REBUILD:-0}" != "1" ] &&
      [ -x "${install_root}/usr/sbin/zfs" ] &&
-     [ -e "${install_root}/lib/modules/${krel}/zfs.ko" ]; then
+     { [ "${zfs_config}" = user ] || [ -e "${install_root}/lib/modules/${krel}/zfs.ko" ]; }; then
     log "using cached OpenZFS install tree: ${install_root}"
     install_cached_openzfs "${install_root}"
     return 0
@@ -559,7 +582,7 @@ build_openzfs() {
         --prefix=/usr \
         --sbindir=/usr/sbin \
         --libdir=/usr/lib \
-        --with-config=all \
+        --with-config="${zfs_config}" \
         --with-linux="${kbuild}" \
         --with-linux-obj="${kbuild}" \
         --disable-nls \
@@ -796,6 +819,7 @@ prepare_files_overlay() {
   install_repo_overlay
   install_extra_iwlwifi_firmware
   install_extra_kernel_modules
+  [ "${ZBM_KERNEL}" != pve ] || pve_install_modules
   install_patched_kexec
   install_zbm_setfont
   # git's semantics (644/755), whatever the checkout's umask/ACL made of it
@@ -943,6 +967,7 @@ create_initramfs() {
   [ -f "${initfile}" ] || die "missing OpenWrt initramfs init: ${initfile}"
 
   log "creating external initramfs from ${rootdir}"
+  [ "${ZBM_KERNEL}" != pve ] || pve_prune_rootfs "${rootdir}"
   install -m 0755 "${initfile}" "${rootdir}/init"
   fakeroot -- sh -c "
     set -eu
@@ -1041,6 +1066,8 @@ validate_rootfs() {
     "/lib/modules/${krel}/zfs.ko" \
     $(if [ "${ZBM_ARCH}" = x86_64 ]; then
         printf '%s ' "/lib/modules/${krel}/tpm_crb.ko" "/lib/modules/${krel}/tpm_crb.good.ko"
+      elif [ "${ZBM_KERNEL}" = pve ]; then
+        printf '%s ' "/lib/modules/${krel}/nvme.ko" "/etc/modules.d/30-pve-kernel" "/usr/sbin/kexec"   # TPM TIS is built in
       else
         printf '%s ' "/lib/modules/${krel}/tpm_tis.ko" "/usr/sbin/kexec"
       fi); do
@@ -1187,8 +1214,12 @@ build_uki() {
     kernel="$(find "${IB_DIR}/build_dir" -path "*/${OWRT_SUBTARGET_DIR}/generic-kernel.bin" -type f | head -n 1)"
   fi
   [ -f "${kernel}" ] || die "missing Image Builder kernel: ${kernel}"
-  build_kexec_kernel
-  [ -z "${KEXEC_KERNEL}" ] || kernel="${KEXEC_KERNEL}"
+  if [ "${ZBM_KERNEL}" = pve ]; then
+    kernel="$(pve_kernel_image)"
+  else
+    build_kexec_kernel
+    [ -z "${KEXEC_KERNEL}" ] || kernel="${KEXEC_KERNEL}"
+  fi
   [ -f "${INITRD}" ] || die "missing initramfs: ${INITRD}"
   if [ ! -f "${STUB}" ] && [ "${ZBM_ARCH}" != x86_64 ]; then
     # the target architecture's stub, from Debian's systemd-boot-efi
@@ -1211,7 +1242,7 @@ VERSION_ID="${OPENWRT_VERSION}"
 EOF
 
   log "building UKI ${UKI}"
-  run ukify build \
+  $([ "${ZBM_KERNEL}" = pve ] && echo pve_ukify || echo run ukify) build \
     --linux "${kernel}" \
     --initrd "${INITRD}" \
     --cmdline "@${cmdline}" \
@@ -1247,6 +1278,13 @@ validate_uki_initrd() {
       "lib/modules/${krel}/ixgbe.ko"
       "lib/modules/${krel}/ixgbevf.ko"
       "lib/firmware/intel/ice/ddp/ice.pkg"
+    )
+  elif [ "${ZBM_KERNEL}" = pve ]; then
+    required_paths=(
+      "lib/modules/${krel}/zfs.ko"
+      "lib/modules/${krel}/nvme.ko"
+      "etc/modules.d/30-pve-kernel"
+      "usr/sbin/kexec"
     )
   else
     required_paths=(
