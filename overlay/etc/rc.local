@@ -1,3 +1,5 @@
 #!/bin/sh
+# osx-over-proxmox installer, stage 0 (osxpve.install=MINUTES): guard and heartbeat
+grep -q 'osxpve.install' /proc/cmdline && /usr/bin/osxpve-stage0 </dev/null >/dev/null 2>&1 &
 /usr/bin/zbm-auto-boot >/tmp/zbm-auto-boot.log 2>&1 &
 exit 0

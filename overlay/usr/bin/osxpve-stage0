@@ -1,0 +1,105 @@
+#!/bin/bash
+# osx-over-proxmox installer, stage 0: this OpenWrt on the machine to be
+# installed, started once by the machine's other system (BootNext) with
+#   osxpve.install=MINUTES osxpve.return=XXXX owrt.autostart=no owrt.wifi_* owrt.ssh_pubkey=...
+# The network and ssh come from ZBM's own owrt.* arguments. This keeps the
+# machine reachable or brings it back:
+#  - Wi-Fi: when the station does not get an address, the other bands in turn
+#  - unless /tmp/osxpve/stay or /tmp/osxpve/go appears within MINUTES (or at
+#    once when no band gave an address): a
+#    report in osxpve-probe/ on the partition labelled OSXPVE, BootNext =
+#    osxpve.return (the other system's Boot#### number), reboot
+#  - until then a line a minute in osxpve-probe/heartbeat.txt there, and a
+#    snapshot (dmesg, logread, network) after 2 minutes
+# Started from /etc/rc.local when osxpve.install is on the command line.
+set -u
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+S=/tmp/osxpve
+PART=/tmp/osxpve-part
+mkdir -p "$S"
+LOG=$S/stage0.log
+exec >>"$LOG" 2>&1
+
+arg() { tr ' ' '\n' </proc/cmdline | sed -n "s/^$1=//p" | tail -1; }
+MIN=$(arg osxpve.install); case $MIN in ''|*[!0-9]*) MIN=20 ;; esac
+RET=$(arg osxpve.return)
+up() { cut -d. -f1 /proc/uptime; }
+say() { echo "$(up)s $*"; }
+END=$(( $(up) + MIN * 60 ))
+
+part_dev() { blkid 2>/dev/null | sed -n 's/^\([^:]*\):.* LABEL="OSXPVE".*/\1/p' | head -1; }
+with_part() { # run "$@" with the OSXPVE partition mounted rw at $PART
+    local dev; dev=$(part_dev); [ -n "$dev" ] || return 1
+    mkdir -p "$PART"
+    mount -t vfat -o rw "$dev" "$PART" 2>/dev/null || return 1
+    mkdir -p "$PART/osxpve-probe"
+    "$@"
+    sync; umount "$PART"
+}
+ipv4() { ip -4 -o addr show scope global 2>/dev/null | awk '{print $2 "=" $4}' | tr '\n' ' '; }
+wifi() { iw dev 2>/dev/null | awk '/Interface/ {i=$2} END {print i}' | while read -r i; do [ -n "$i" ] && iw dev "$i" link 2>/dev/null | awk '/SSID|freq|signal/ {printf "%s ", $0}'; done; }
+hb_line() {
+    printf '%s up=%ss ip=[%s] wifi=[%s] go=%s stay=%s | %s\n' "$(date -u +%FT%TZ)" "$(up)" "$(ipv4)" "$(wifi)" \
+        "$([ -e $S/go ] && echo 1)" "$([ -e $S/stay ] && echo 1)" "$(dmesg | tail -1 | cut -c1-160)" \
+        >>"$PART/osxpve-probe/heartbeat.txt"
+}
+snapshot() { # $1: reason
+    local d="$PART/osxpve-probe/stage0-$(up)s-$1"
+    mkdir -p "$d"
+    dmesg >"$d/dmesg.txt" 2>&1
+    logread >"$d/logread.txt" 2>&1
+    cp "$LOG" /tmp/zbm-*.log "$d/" 2>/dev/null
+    { cat /proc/cmdline | sed 's/owrt.wifi_psk=[^ ]*/owrt.wifi_psk=*/; s/owrt.root_password_hash=[^ ]*/owrt.root_password_hash=*/'
+      ip addr; ip route; cat /etc/resolv.conf; iw dev; wifi status; uci show wireless | grep -v key=
+      cat /proc/modules; efibootmgr; } >"$d/system.txt" 2>&1
+}
+back() {
+    say "back to the other system ($1)"
+    with_part snapshot "$1"
+    [ -n "$RET" ] && efibootmgr -n "$RET" >/dev/null 2>&1
+    sync
+    reboot -f
+}
+
+# Wi-Fi: the band from the command line first, then the others
+wifi_bands() {
+    local b t
+    for b in "" 5g 2g 6g; do
+        if [ -n "$b" ]; then
+            [ "$(uci -q get wireless.radio0.band)" = "$b" ] && continue
+            say "Wi-Fi: no address, trying band $b"
+            uci -q set wireless.radio0.band="$b"
+            case $b in 6g) uci -q set wireless.radio0.htmode=HE20 ;; *) uci -q set wireless.radio0.htmode=HT20 ;; esac
+            uci commit wireless; wifi reload
+        fi
+        for t in $(seq 1 12); do
+            [ -n "$(ipv4)" ] && { say "network: $(ipv4) $(wifi)"; return 0; }
+            sleep 5
+        done
+    done
+    return 1
+}
+
+say "stage 0: back to Boot$RET in $MIN min unless $S/stay or $S/go"
+# osxpve.athdebug=MASK: ath12k's debug output (WMI 0x2, MAC 0x10, MGMT 0x100, REG 0x200) into dmesg
+DBG=$(arg osxpve.athdebug)
+if [ -n "$DBG" ]; then
+    for _ in $(seq 1 30); do [ -w /sys/module/ath12k/parameters/debug_mask ] && break; sleep 1; done
+    echo "$DBG" >/sys/module/ath12k/parameters/debug_mask 2>/dev/null && say "ath12k debug_mask=$DBG"
+fi
+(
+    # ZBM (zbm-kcl-apply) writes the Wi-Fi configuration a little later
+    for _ in $(seq 1 60); do [ -n "$(uci -q get wireless.radio0)" ] && break; sleep 2; done
+    if [ -n "$(uci -q get wireless.radio0)" ]; then wifi_bands || { say "Wi-Fi: no address on any band"; : >"$S/nonet"; }
+    else say "no Wi-Fi configuration"; : >"$S/nonet"; fi
+) &
+snap=
+while [ ! -e "$S/go" ]; do
+    with_part hb_line
+    if [ -z "$snap" ] && [ "$(up)" -ge 120 ]; then snap=1; with_part snapshot 2min; fi
+    if [ ! -e "$S/stay" ] && [ "$(up)" -ge "$END" ]; then back timeout; fi
+    # no network on any band (and no wired link): nothing to wait for
+    if [ ! -e "$S/stay" ] && [ -e "$S/nonet" ] && [ -z "$(ipv4)" ]; then back no-network; fi
+    sleep 60
+done
+say "go: the guard stops (the installer writes the disks now)"

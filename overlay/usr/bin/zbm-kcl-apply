@@ -71,6 +71,58 @@ unblock_wireless_rfkill() {
   done
 }
 
+# Machine firmware an installer left on an ESP in \EFI\osxpve\firmware (a
+# /lib/firmware tree, e.g. Wi-Fi board data only the machine's Windows had):
+# copied into /lib/firmware, then the Wi-Fi drivers that probed without it are
+# reloaded so their radio appears.
+machine_firmware_from_esp() {
+  local mnt=/tmp/zbm-esp-fw dev found="" i m r fw
+
+  mkdir -p "${mnt}"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    for dev in /dev/nvme*n*p* /dev/sd*[0-9] /dev/vd*[0-9] /dev/mmcblk*p*; do
+      [ -b "${dev}" ] || continue
+      mount -t vfat -o ro "${dev}" "${mnt}" 2>/dev/null || continue
+      if [ -d "${mnt}/EFI/osxpve/firmware" ] && cp -a "${mnt}/EFI/osxpve/firmware/." /lib/firmware/; then
+        found="${dev}"
+      fi
+      umount "${mnt}" 2>/dev/null || true
+      [ -n "${found}" ] && break 2
+    done
+    # disks are there and none has the folder: nothing to wait for
+    ls /dev/nvme*n*p* /dev/sd*[0-9] /dev/vd*[0-9] /dev/mmcblk*p* >/dev/null 2>&1 && break
+    sleep 1
+  done
+  [ -n "${found}" ] || return 0
+  printf '<6>%s\n' "[zbm-kcl-apply] machine firmware from ${found}" >/dev/kmsg 2>/dev/null || true
+  # DSPs whose firmware (from Windows) only arrived now: the kernel tried them
+  # at boot and left them offline. The ADSP carries pmic_glink: the USB-C
+  # ports (role, orientation), battery and charging.
+  for r in /sys/class/remoteproc/remoteproc*; do
+    [ -r "${r}/state" ] && [ -r "${r}/firmware" ] || continue
+    [ "$(cat "${r}/state")" = offline ] || continue
+    fw="$(cat "${r}/firmware")"
+    [ -f "/lib/firmware/${fw}" ] || continue
+    if echo start > "${r}/state" 2>/dev/null; then
+      printf '<6>%s\n' "[zbm-kcl-apply] started $(cat "${r}/name" 2>/dev/null) with ${fw}" >/dev/kmsg 2>/dev/null || true
+    else
+      printf '<4>%s\n' "[zbm-kcl-apply] could not start $(cat "${r}/name" 2>/dev/null) with ${fw}" >/dev/kmsg 2>/dev/null || true
+    fi
+  done
+  ls -d /sys/class/ieee80211/* >/dev/null 2>&1 && return 0
+  for m in ath12k_wifi7 ath11k_pci; do
+    grep -q "^${m} " /proc/modules || continue
+    rmmod "${m}" 2>/dev/null || true
+    insmod "${m}" 2>/dev/null || true
+    printf '<6>%s\n' "[zbm-kcl-apply] reloaded ${m}" >/dev/kmsg 2>/dev/null || true
+  done
+  for i in $(seq 1 20); do
+    ls -d /sys/class/ieee80211/* >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 0
+}
+
 discover_ethernet_ifname_by_mac() {
   local want ifn mac
 
@@ -612,6 +664,7 @@ fi
 [ -n "${net_ifname}" ] || net_ifname=eth0
 [ -n "${wifi_device}" ] || wifi_device=radio0
 [ -n "${wifi_ifname}" ] || wifi_ifname=wlan0
+machine_firmware_from_esp
 unblock_wireless_rfkill
 [ -n "${wifi_phy}" ] || wifi_phy="$(discover_wireless_phy || true)"
 [ -n "${wifi_path}" ] || wifi_path="$(wireless_phy_path "${wifi_phy}" || true)"
@@ -635,6 +688,18 @@ if [ "${clevis_store}" = "vfat" ] && [ -z "${clevis_file_location}" ]; then
 fi
 
 ssh_pubkey="$(strip_wrapping_quotes "${ssh_pubkey}")"
+# OpenWrt 25.12's station config (wifi/supplicant.uc) writes every key quoted,
+# as a passphrase; a 64-hex key is the raw PSK (what the installer passes, so
+# the password itself is nowhere on the ESP) and must go in unquoted
+raw_psk_station_patch() {
+  local f=/usr/share/ucode/wifi/supplicant.uc
+  [ -f "${f}" ] && ! grep -q 'osxpve-raw-psk' "${f}" || return 0
+  sed -i 's|^\([[:space:]]*\)config.psk = `"${config.key}"`;|\1config.psk = match(config.key, /^[0-9a-fA-F]{64}$/) ? config.key : `"${config.key}"`; // osxpve-raw-psk|' "${f}"
+}
+raw_psk_station_patch
+# an SSID with spaces comes quoted (owrt.wifi_ssid="My Net"); UCI wants it bare
+wifi_ssid="$(strip_wrapping_quotes "${wifi_ssid}")"
+wifi_psk="$(strip_wrapping_quotes "${wifi_psk}")"
 target_kcl_append="$(strip_wrapping_quotes "${target_kcl_append}")"
 target_kcl_override="$(strip_wrapping_quotes "${target_kcl_override}")"
 target_console_font="$(strip_wrapping_quotes "${target_console_font}")"

@@ -30,11 +30,14 @@ PVE_LINUX_HASH="${PVE_LINUX_HASH:-8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae5
 PVE_DTBS="${PVE_DTBS:-qcom/glymur-asus-zenbook-a16-ux3607oa}"
 PVE_HWIDS_DIR="${PVE_HWIDS_DIR:-${TOPDIR}/hwids/aa64}"
 PVE_EXTRA_MODULES_DIR="${PVE_EXTRA_MODULES_DIR:-}"
-# what the armsr image carries as kmods (disks, USB, NICs, Wi-Fi), here from the PVE kernel
+# what the armsr image carries as kmods (disks, USB, NICs, Wi-Fi), here from the PVE kernel;
+# the Wi-Fi ciphers too (ccm/gcm: mac80211 allocates them per key at runtime, and
+# without ccm(aes) every WPA2 pairwise key fails with -ENOENT, reported by
+# wpa_supplicant as "4-Way Handshake failed - pre-shared key may be incorrect")
 PVE_BASE_MODULES="${PVE_BASE_MODULES:-zfs spl nvme ahci xhci_pci xhci_plat_hcd usbhid hid_generic \
   hid_multitouch i2c_hid_of usb_storage uas e1000e igb ixgbe ixgbevf i40e iavf ice atlantic tg3 r8169 \
   usbnet asix ax88179_178a cdc_ether cdc_ncm rtl8150 r8152 cfg80211 mac80211 iwlwifi iwldvm iwlmvm \
-  mt7921e mt7925e rtw89_8852be rtw89_8852ce rtw88_8822ce ath11k_pci ath12k virtio_gpu}"
+  mt7921e mt7925e rtw89_8852be rtw89_8852ce rtw88_8822ce ath11k_pci ath12k qrtr qrtr_mhi ath12k_wifi7 virtio_gpu overlay isofs nls_utf8 rndis_host ipheth ucsi_glink typec_ucsi pmic_glink_altmode qcom_battmgr ccm aes_ce_ccm gcm ghash_ce}"
 PVE_ROOT="${PVE_ROOT:-${BUILDDIR}/pve-kernel-${PVE_KREL}}"
 PVE_DTB_DIR="${PVE_DTB_DIR:-${BUILDDIR}/pve-dtbs-${PVE_LINUX_VERSION}}"
 
