@@ -1,0 +1,84 @@
+#!/bin/bash
+# osxpve-handover MNT FS — the firmware handover of osx-over-proxmox
+# (osxpve.handover=efi), for machines where kexec cannot start the next kernel
+# (Snapdragon X2 laptops: the firmware resets the SoC). Instead of kexec,
+# ZFSBootMenu prepares the next boot and reboots through the firmware:
+#   - the boot environment, mounted at MNT, says what it boots, from inside
+#     the encrypted pool (MNT/etc/osxpve/handover, written by the system's
+#     osxpve-handover-prepare): the SHA-256 of its UKI, the PCRs 4 and 11 the
+#     firmware and systemd-stub will measure for it, its firmware entry, the
+#     ESP holding it;
+#   - the UKI on that ESP must match the recorded hash;
+#   - the key this boot unlocked (the clevis hook leaves it in tmpfs) is sealed
+#     once more to the TPM, for the next boot only: PCRs 0 and 7 as now (same
+#     firmware), 4 and 11 as recorded, and stored in the EFI variable
+#     OsxpveHandoverJWE, which the UKI's initramfs unseals and deletes;
+#   - BootNext is set to the UKI's entry.
+# The caller unmounts and exports the pools, then reboots. Any failure leaves
+# no variable and no BootNext behind and returns 1.
+set -u
+mnt=$1
+H="$mnt/etc/osxpve/handover"
+KEYFILE=/run/osxpve-handover/key
+GUID=55555555-5555-5555-5555-555555555555
+VAR="$GUID-OsxpveHandoverJWE"
+POLICY_PCRS="0,4,7,11"
+export TPM2TOOLS_TCTI=device:/dev/tpmrm0
+
+log() { echo "osxpve-handover: $*" >&2; echo "<5>osxpve-handover: $*" > /dev/kmsg 2>/dev/null; }
+fail() { log "FAILED: $*"; cleanup_var; exit 1; }
+cleanup_var() {
+  local f=/sys/firmware/efi/efivars/OsxpveHandoverJWE-$GUID
+  [ -e "$f" ] || return 0
+  chattr -i "$f" 2>/dev/null; rm -f "$f"
+}
+hex2bin() { printf "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
+pcr_now() {   # current sha256 value of PCR $1, as 64 hex digits
+  tpm2_pcrread "sha256:$1" 2>/dev/null | awk -v n="$1" '$1 == n && $2 == ":" {v = $3; sub(/^0x/, "", v); print tolower(v)}'
+}
+
+for f in uki.sha256 pcr4 pcr11 bootnum partuuid; do
+  [ -s "$H/$f" ] || fail "no $H/$f (is osxpve-handover-prepare installed and run in the system?)"
+done
+[ -s "$KEYFILE" ] || fail "no unlocked key in $KEYFILE (the clevis hook did not unlock this pool)"
+[ -e /dev/tpmrm0 ] || fail "no TPM"
+for t in clevis jose tpm2_pcrread efivar efibootmgr blkid sha256sum; do
+  command -v "$t" >/dev/null || fail "missing $t"
+done
+
+want=$(head -1 "$H/uki.sha256"); pcr4=$(head -1 "$H/pcr4"); pcr11=$(head -1 "$H/pcr11")
+num=$(head -1 "$H/bootnum"); uuid=$(head -1 "$H/partuuid")
+
+# the UKI that will boot must be the one the system recorded
+dev=$(blkid -t "PARTUUID=$uuid" -o device 2>/dev/null | head -1)
+[ -n "$dev" ] || fail "no partition with PARTUUID $uuid"
+esp=$(mktemp -d)
+mount -t vfat -o ro "$dev" "$esp" || { rmdir "$esp"; fail "cannot mount $dev"; }
+have=$(sha256sum "$esp/EFI/osxpve/pve.efi" 2>/dev/null | cut -d' ' -f1)
+umount "$esp"; rmdir "$esp"
+[ "$have" = "$want" ] || fail "EFI/osxpve/pve.efi on $dev (${have:0:16}) is not the system's UKI (${want:0:16})"
+
+# the next boot's PCRs, in index order, as clevis's pcr_digest (base64url)
+pcr0=$(pcr_now 0); pcr7=$(pcr_now 7)
+for v in "$pcr0" "$pcr4" "$pcr7" "$pcr11"; do
+  [ ${#v} -eq 64 ] || fail "bad PCR value '$v'"
+done
+pcrs=/run/osxpve-handover/pcrs.bin
+{ hex2bin "$pcr0"; hex2bin "$pcr4"; hex2bin "$pcr7"; hex2bin "$pcr11"; } > "$pcrs"
+[ "$(wc -c < "$pcrs")" -eq 128 ] || fail "PCR values file has the wrong size"
+digest=$(jose b64 enc -I "$pcrs") || fail "jose b64"
+rm -f "$pcrs"
+
+jwe=/run/osxpve-handover/next.jwe
+clevis encrypt tpm2 "{\"pcr_bank\":\"sha256\",\"pcr_ids\":\"$POLICY_PCRS\",\"pcr_digest\":\"$digest\"}" \
+  < "$KEYFILE" > "$jwe" 2>/run/osxpve-handover/clevis.log || fail "clevis encrypt: $(tail -1 /run/osxpve-handover/clevis.log)"
+
+grep -q ' /sys/firmware/efi/efivars ' /proc/mounts || mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+mount -o rw,remount /sys/firmware/efi/efivars 2>/dev/null
+cleanup_var
+efivar -n "$VAR" --write -f "$jwe" || fail "cannot write the EFI variable $VAR"
+rm -f "$jwe"
+efibootmgr -q -n "$num" || fail "cannot set BootNext $num"
+efibootmgr | grep -q "^BootNext: $num" || fail "BootNext $num did not stick"
+log "sealed for Boot$num (pve.efi ${want:0:16}, PCRs $POLICY_PCRS); rebooting into it"
+exit 0

@@ -1239,6 +1239,16 @@ load_key_clevis() {
     zdebug "Found dataset for clevis unlocking: $unlock_dataset"
     KEYLOCATION="$(get_fs_value "${unlock_dataset}" keylocation)" || KEYLOCATION=
     KEYFILE="${KEYLOCATION#file://}"
+    # osx-over-proxmox firmware handover (osxpve.handover=efi): the pool keeps
+    # keylocation=prompt (its system boots directly, the initramfs lies on an
+    # unencrypted ESP); the key unlocked here goes to tmpfs, the hook loads it
+    # itself (below) and osxpve-handover seals it again for the next boot
+    if [ "${KEYLOCATION}" = "prompt" ] && [ "$(kcl_get osxpve.handover || true)" = "efi" ]; then
+      mkdir -p /run/osxpve-handover && chmod 0700 /run/osxpve-handover
+      KEYFILE=/run/osxpve-handover/key
+      KEYLOCATION="file://${KEYFILE}"
+      HANDOVER_KEYFILE=1
+    fi
 	    if [ "${KEYLOCATION}" = "${KEYFILE}" ] || [ -z "${KEYFILE}" ]; then
 	        # That's not us
 	        zwarn "keylocation is not file while clevis unlock is set for dataset $unlock_dataset"
@@ -1460,3 +1470,12 @@ unset src sources
 
 hook_dataset="${1:-${ZBM_ENCRYPTION_ROOT:-}}"
 load_key_clevis "${hook_dataset}"
+hook_rc=$?
+# handover mode: the pool's keylocation is prompt, so ZFSBootMenu would ask;
+# load the unlocked key from tmpfs here instead
+if [ "${hook_rc}" -eq 0 ] && [ -n "${HANDOVER_KEYFILE:-}" ] && [ -s "${KEYFILE}" ] && \
+   [ "$(zfs get -H -p -o value keystatus "${unlock_dataset}" 2>/dev/null)" = "unavailable" ]; then
+  chmod 0600 "${KEYFILE}"
+  zfs load-key -L "file://${KEYFILE}" "${unlock_dataset}" 2>>"${CLEVIS_HOOK_LOG}" || hook_rc=1
+fi
+exit "${hook_rc}"

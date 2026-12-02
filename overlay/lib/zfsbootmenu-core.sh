@@ -416,12 +416,32 @@ kexec_kernel() {
   cli_args="$( load_be_cmdline "${fs}" )"
   root_prefix="$( find_root_prefix "${fs}" "${mnt}" )"
 
+  # osx-over-proxmox: where kexec cannot start the next kernel (Snapdragon X2
+  # laptops reset at kexec), hand over through the firmware instead: seal the
+  # key for the boot environment's UKI and reboot into it (osxpve-handover)
+  local handover=""
+  if grep -qw 'osxpve.handover=efi' /proc/cmdline && [ -x /libexec/osxpve-handover ]; then
+    handover=1
+    if ! output="$( /libexec/osxpve-handover "${mnt}" "${fs}" 2>&1 )"; then
+      zerror "firmware handover to ${fs} failed"
+      zerror "${output}"
+      umount_be "${mnt}"
+      timed_prompt -d 10 \
+        -m "$( colorize red 'Firmware handover failed' )" \
+        -m "$( colorize orange "${output##*FAILED: }" )"
+      return 1
+    fi
+    zinfo "${output}"
+  fi
+
   # --reuse-video-type exists only in x86 kexec-tools (arm64's prints its
   # usage and fails the load)
   local video_arg=""
   [ "$( uname -m )" = x86_64 ] && video_arg="--reuse-video-type"
 
-  if ! output="$( kexec -a ${video_arg} -l "${mnt}${kernel}" \
+  if [ -n "${handover}" ]; then
+    :
+  elif ! output="$( kexec -a ${video_arg} -l "${mnt}${kernel}" \
     --initrd="${mnt}${initramfs}" \
     --command-line="${root_prefix}${fs} ${cli_args}" 2>&1 )"
   then
@@ -460,6 +480,13 @@ kexec_kernel() {
         "ZBM_SELECTED_KERNEL=${kernel}" "ZBM_SELECTED_BE=${fs}" "${tdhook}"
     done
     unset tdhook
+  fi
+
+  if [ -n "${handover}" ]; then
+    zinfo "rebooting into ${fs} through the firmware"
+    sync
+    reboot -f
+    return 1
   fi
 
   if ! output="$( kexec -e -i 2>&1 )"; then
@@ -1839,6 +1866,13 @@ load_key() {
       fi
     done
     unset _hook
+  fi
+
+  # A hook may have loaded the key itself (osx-over-proxmox handover with
+  # keylocation=prompt): then there is nothing to prompt for
+  if ! be_is_locked "${fs}" >/dev/null 2>&1; then
+    zdebug "a load-key hook unlocked ${encroot}"
+    return 0
   fi
 
   # Default to 0 when unset
