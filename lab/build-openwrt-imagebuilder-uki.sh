@@ -1008,6 +1008,7 @@ validate_rootfs() {
     "/usr/bin/zbm-auto-boot" \
     "/usr/bin/zbm-network-up" \
     "/etc/hotplug.d/iface/95-zbm-source-routes" \
+    "/etc/hotplug.d/net/20-r8152-eee" \
     "/usr/bin/tput" \
     "/usr/bin/stty" \
     "/usr/bin/udevadm" \

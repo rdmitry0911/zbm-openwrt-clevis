@@ -1,0 +1,11 @@
+#!/bin/sh
+# Realtek RTL8156 USB adapters (r8152) with Energy-Efficient Ethernet on drop
+# the link every few minutes (2-3 s carrier off, at random intervals; ASUS
+# Zenbook A16's 2.5G adapter at 1 Gb/s): EEE off as each one appears. The
+# driver keeps the setting across link changes and USB suspend.
+[ "${ACTION:-}" = add ] || exit 0
+[ -n "${INTERFACE:-}" ] || exit 0
+case "$(readlink "/sys/class/net/${INTERFACE}/device/driver" 2>/dev/null)" in
+  */r8152) ethtool --set-eee "${INTERFACE}" eee off 2>/dev/null ;;
+esac
+exit 0
