@@ -16,8 +16,10 @@
 # - device trees: built from the Linux release the kernel follows, in the UKI
 #   as .dtbauto with .hwids (systemd-stub 257 installs one only on a machine
 #   whose SMBIOS HWIDs match: everything else boots on ACPI as before);
-# - PVE_EXTRA_MODULES_DIR: out-of-tree .ko files for exactly this kernel
-#   (the Qualcomm QTEE TPM: tee.ko, qcomtee.ko, tpm_qcom.ko), added to the set.
+# - PVE_EXTRA_MODULES_DIR: out-of-tree .ko files for exactly this kernel,
+#   added to the set; one named like a kernel module replaces it (Snapdragon
+#   X2: tpm_qcom_qsee.ko, the firmware TPM through QSEECOM, and pmic_glink.ko
+#   that waits for its platform device; osx-over-proxmox tools/).
 
 PVE_KERNEL_VERSION="${PVE_KERNEL_VERSION:-7.3.5-1}"
 PVE_KREL="${PVE_KREL:-${PVE_KERNEL_VERSION}-pve}"
