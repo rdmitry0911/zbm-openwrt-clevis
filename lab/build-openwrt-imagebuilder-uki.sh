@@ -84,6 +84,10 @@ UKI="${UKI:-${OUTDIR}/vmlinuz-openwrt-${OPENWRT_VERSION}-${OWRT_TARGET_DASH}-gen
 STUB="${STUB:-/usr/lib/systemd/boot/efi/${EFI_STUB_NAME}}"
 WORLD_REF="${WORLD_REF:-${TOPDIR}/lab/openwrt-current-world.txt}"
 OVERLAY_DIR="${OVERLAY_DIR:-${TOPDIR}/overlay}"
+# LOCAL_OVERLAY_DIR: files of one site or machine laid over the image after
+# the repository overlay (e.g. a regulatory database with its CRDA helper);
+# they stay outside the repository
+LOCAL_OVERLAY_DIR="${LOCAL_OVERLAY_DIR:-}"
 if [ "${ZBM_ARCH}" = x86_64 ] && { [ -n "${HOST_TOOL_ROOTFS:-}" ] || [ -d /tmp/openwrt-zbm-rootfs ]; }; then
   HOST_TOOL_ROOTFS="${HOST_TOOL_ROOTFS:-/tmp/openwrt-zbm-rootfs}"
 else
@@ -807,6 +811,12 @@ install_repo_overlay() {
   install -m 0755 "${TOPDIR}/hooks/load_key_zfs_clevis_hook.sh" \
     "${FILES_DIR}/libexec/load_key.d/10-clevis-tpm2"
   ln -snf ../init.d/zbm-kcl-setup "${FILES_DIR}/etc/rc.d/S19zbm-kcl-setup"
+
+  if [ -n "${LOCAL_OVERLAY_DIR}" ]; then
+    [ -d "${LOCAL_OVERLAY_DIR}" ] || die "missing local overlay directory: ${LOCAL_OVERLAY_DIR}"
+    log "copying local overlay ${LOCAL_OVERLAY_DIR}"
+    rsync -a "${LOCAL_OVERLAY_DIR}/" "${FILES_DIR}/"
+  fi
 }
 
 prepare_files_overlay() {
