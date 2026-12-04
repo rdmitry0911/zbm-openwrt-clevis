@@ -1239,11 +1239,13 @@ load_key_clevis() {
     zdebug "Found dataset for clevis unlocking: $unlock_dataset"
     KEYLOCATION="$(get_fs_value "${unlock_dataset}" keylocation)" || KEYLOCATION=
     KEYFILE="${KEYLOCATION#file://}"
-    # osx-over-proxmox firmware handover (osxpve.handover=efi): the pool keeps
-    # keylocation=prompt (its system boots directly, the initramfs lies on an
-    # unencrypted ESP); the key unlocked here goes to tmpfs, the hook loads it
-    # itself (below) and osxpve-handover seals it again for the next boot
-    if [ "${KEYLOCATION}" = "prompt" ] && [ "$(kcl_get osxpve.handover || true)" = "efi" ]; then
+    # osx-over-proxmox handover (osxpve.handover=efi|kexec): the pool keeps
+    # keylocation=prompt (its system also boots directly, the initramfs lies on
+    # an unencrypted ESP); the key unlocked here goes to tmpfs, the hook loads it
+    # itself (below), and osxpve-handover seals it again for the next boot (efi)
+    # or osxpve-kexec-initrd hands it to the system's initramfs in memory (kexec)
+    case "$(kcl_get osxpve.handover || true)" in efi|kexec) handover_mode=1 ;; *) handover_mode= ;; esac
+    if [ "${KEYLOCATION}" = "prompt" ] && [ -n "${handover_mode}" ]; then
       mkdir -p /run/osxpve-handover && chmod 0700 /run/osxpve-handover
       KEYFILE=/run/osxpve-handover/key
       KEYLOCATION="file://${KEYFILE}"
