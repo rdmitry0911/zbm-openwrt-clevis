@@ -1,0 +1,55 @@
+#!/bin/sh
+# osxpve-kexec-initrd INITRD - the kexec handover of osx-over-proxmox
+# (osxpve.handover=kexec): the system's initramfs (INITRD, from the encrypted
+# boot environment) followed by one more cpio archive that carries the key the
+# clevis unlock left in /run/osxpve-handover/key, as osxpve-kexec/key (0400).
+# The kernel unpacks both into its RAM-backed root, where the system's load-key
+# extension (initramfs-osxpve-handover-loadkey) uses the key and wipes it. The
+# key never reaches a disk. Prints the path of the combined initramfs (tmpfs);
+# on failure prints "FAILED: reason" and exits non-zero. The key file is wiped
+# once copied.
+set -eu
+src=${1:?INITRD}
+d=/run/osxpve-handover
+key=$d/key
+out=$d/initrd
+
+fail() { echo "FAILED: $*"; exit 1; }
+[ -s "$src" ] || fail "no initramfs $src"
+[ -s "$key" ] || fail "no key from the unlock (osxpve.handover=kexec needs clevis.decrypt=yes)"
+
+# zero bytes up to the next multiple of 4 after N bytes
+pad4() {
+	r=$(( $1 % 4 ))
+	[ "$r" -eq 0 ] || head -c $(( 4 - r )) /dev/zero
+}
+
+# one newc entry: NAME MODE(decimal) INO [FILE]
+newc() {
+	size=0
+	[ -z "${4:-}" ] || size=$(wc -c < "$4")
+	nsz=$(( ${#1} + 1 ))
+	printf '070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X' \
+		"$3" "$2" 0 0 1 0 "$size" 0 0 0 0 "$nsz" 0
+	printf '%s\000' "$1"
+	pad4 $(( 110 + nsz ))
+	if [ -n "${4:-}" ]; then
+		cat "$4"
+		pad4 "$size"
+	fi
+}
+
+umask 077
+cat "$src" > "$out"
+# the appended archive starts 4-byte aligned
+pad4 "$(wc -c < "$out")" >> "$out"
+{
+	newc osxpve-kexec 16832 1             # directory, 040700
+	newc osxpve-kexec/key 33024 2 "$key"  # regular file, 0100400
+	newc TRAILER!!! 0 0
+} >> "$out"
+
+# the key now only lives in the combined initramfs, until kexec loads it
+dd if=/dev/zero of="$key" bs=1 count="$(wc -c < "$key")" conv=notrunc 2>/dev/null || true
+rm -f "$key"
+echo "$out"

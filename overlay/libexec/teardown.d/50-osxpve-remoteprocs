@@ -1,0 +1,16 @@
+#!/bin/sh
+# osx-over-proxmox: before the system takes over (kexec or the firmware
+# handover's reboot), stop the DSPs this kernel started (ADSP, CDSP on
+# Snapdragon X). Left running across kexec they keep doing DMA into this
+# kernel's memory, and the next kernel's SMMU faults on every access (a storm
+# that also keeps Wi-Fi from coming up); the next kernel starts them again from
+# their firmware. The SoCCP, which the firmware started, is left alone.
+for r in /sys/class/remoteproc/remoteproc*; do
+	[ -r "${r}/name" ] && [ -r "${r}/state" ] || continue
+	case "$(cat "${r}/name")" in
+	adsp|cdsp)
+		[ "$(cat "${r}/state")" = running ] && echo stop > "${r}/state" 2>/dev/null
+		;;
+	esac
+done
+exit 0

@@ -1,0 +1,56 @@
+From: osx-over-proxmox
+Subject: [PATCH] arm64: dts: qcom: glymur: set the USB3 controllers' clock rates
+
+Backport of linux-next's glymur.dtsi (v7.4): the USB 3 controllers get
+assigned-clocks/assigned-clock-rates for their mock_utmi (19.2 MHz) and master
+(200 MHz) clocks, as usb_hs already has in v7.3. Without them the kernel keeps
+whatever rate it finds: 200 MHz after UEFI, but 19.2 MHz when it was started by
+kexec (the previous kernel parked the clocks), and devices on the Type-C ports
+then fail with -EPROTO (RTL8156: "can't set config #1, error -71").
+
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi	2026-12-04 09:33:03.455750508 +0200
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi	2026-12-04 09:33:03.471750824 +0200
+@@ -4572,6 +4572,10 @@
+ 				      "noc_aggr_north",
+ 				      "noc_aggr_south";
+ 
++			assigned-clocks = <&gcc GCC_USB30_PRIM_MOCK_UTMI_CLK>,
++					  <&gcc GCC_USB30_PRIM_MASTER_CLK>;
++			assigned-clock-rates = <19200000>, <200000000>;
++
+ 			interrupts-extended = <&intc GIC_SPI 140 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&intc GIC_SPI 371 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&pdc 90 IRQ_TYPE_EDGE_BOTH>,
+@@ -4647,6 +4651,10 @@
+ 				      "noc_aggr_north",
+ 				      "noc_aggr_south";
+ 
++			assigned-clocks = <&gcc GCC_USB30_SEC_MOCK_UTMI_CLK>,
++					  <&gcc GCC_USB30_SEC_MASTER_CLK>;
++			assigned-clock-rates = <19200000>, <200000000>;
++
+ 			interrupts-extended = <&intc GIC_SPI 875 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&intc GIC_SPI 369 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&pdc 88 IRQ_TYPE_EDGE_BOTH>,
+@@ -4723,6 +4731,10 @@
+ 				      "noc_aggr_north",
+ 				      "noc_aggr_south";
+ 
++			assigned-clocks = <&gcc GCC_USB30_TERT_MOCK_UTMI_CLK>,
++					  <&gcc GCC_USB30_TERT_MASTER_CLK>;
++			assigned-clock-rates = <19200000>, <200000000>;
++
+ 			interrupts-extended = <&intc GIC_SPI 871 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&intc GIC_SPI 370 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&pdc 89 IRQ_TYPE_EDGE_BOTH>,
+@@ -4869,6 +4881,10 @@
+ 				      "noc_aggr_north",
+ 				      "noc_aggr_south";
+ 
++			assigned-clocks = <&gcc GCC_USB30_MP_MOCK_UTMI_CLK>,
++					  <&gcc GCC_USB30_MP_MASTER_CLK>;
++			assigned-clock-rates = <19200000>, <200000000>;
++
+ 			interrupts-extended = <&intc GIC_SPI 132 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&intc GIC_SPI 345 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&intc GIC_SPI 346 IRQ_TYPE_LEVEL_HIGH>,

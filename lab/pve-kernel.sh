@@ -60,7 +60,9 @@ pve_prepare_kernel() {
 # The device trees, and each one's preprocessed source (for module selection).
 pve_build_dtbs() {
   local tarball="${BUILDDIR}/downloads/linux-${PVE_LINUX_VERSION}.tar.xz" src dtc dt pre
-  if [ -n "${PVE_DTBS}" ] && [ -f "${PVE_DTB_DIR}/.stamp-$(printf '%s' "${PVE_DTBS}" | sha256sum | cut -c1-12)" ]; then
+  local stamp
+  stamp="${PVE_DTB_DIR}/.stamp-$( { printf '%s' "${PVE_DTBS}"; cat "${TOPDIR}"/lab/dts-patches/*.patch 2>/dev/null; } | sha256sum | cut -c1-12)"
+  if [ -n "${PVE_DTBS}" ] && [ -f "${stamp}" ]; then
     return 0
   fi
   download_checked "${PVE_LINUX_URL}" "${tarball}" "${PVE_LINUX_HASH}"
@@ -71,6 +73,18 @@ pve_build_dtbs() {
     "linux-${PVE_LINUX_VERSION}/arch/arm64/boot/dts" "linux-${PVE_LINUX_VERSION}/arch/arm/boot/dts" \
     "linux-${PVE_LINUX_VERSION}/include/dt-bindings" "linux-${PVE_LINUX_VERSION}/include/uapi" \
     "linux-${PVE_LINUX_VERSION}/scripts/dtc"
+  # backports for device trees of this release (lab/dts-patches): applied
+  # unless the release already has them
+  local patch
+  for patch in "${TOPDIR}"/lab/dts-patches/*.patch; do
+    [ -f "${patch}" ] || continue
+    if patch -d "${src}" -p1 -R --dry-run -s -f < "${patch}" >/dev/null 2>&1; then
+      log "device tree backport already in ${PVE_LINUX_VERSION}: $(basename "${patch}")"
+    else
+      patch -d "${src}" -p1 -s -N < "${patch}" || die "device tree backport does not apply: ${patch}"
+      log "device tree backport: $(basename "${patch}")"
+    fi
+  done
   # dtc from the same tree, for the host (a Debian binary needs Debian's glibc)
   dtc="${src}/scripts/dtc/dtc"
   (
@@ -91,7 +105,7 @@ pve_build_dtbs() {
     log "device tree $(basename "${dt}").dtb"
   done
   rm -rf "${src}"
-  touch "${PVE_DTB_DIR}/.stamp-$(printf '%s' "${PVE_DTBS}" | sha256sum | cut -c1-12)"
+  touch "${stamp}"
 }
 
 # The modules into the overlay: flat, as kmodloader wants them, with the

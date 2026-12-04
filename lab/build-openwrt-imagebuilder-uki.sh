@@ -1019,6 +1019,8 @@ validate_rootfs() {
     "/usr/bin/zbm-network-up" \
     "/etc/hotplug.d/iface/95-zbm-source-routes" \
     "/etc/hotplug.d/net/20-r8152-eee" \
+    "/libexec/osxpve-kexec-initrd" \
+    "/libexec/teardown.d/50-osxpve-remoteprocs" \
     "/usr/bin/tput" \
     "/usr/bin/stty" \
     "/usr/bin/udevadm" \

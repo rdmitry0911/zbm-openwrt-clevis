@@ -434,6 +434,23 @@ kexec_kernel() {
     zinfo "${output}"
   fi
 
+  # osx-over-proxmox kexec handover (osxpve.handover=kexec): the system's
+  # initramfs gets the unlocked key as one more cpio archive, in memory only
+  local kexec_initrd="${mnt}${initramfs}"
+  if [ -z "${handover}" ] && grep -qw 'osxpve.handover=kexec' /proc/cmdline \
+    && [ -x /libexec/osxpve-kexec-initrd ]; then
+    if ! kexec_initrd="$( /libexec/osxpve-kexec-initrd "${mnt}${initramfs}" 2>&1 )"; then
+      zerror "kexec handover to ${fs} failed"
+      zerror "${kexec_initrd}"
+      umount_be "${mnt}"
+      timed_prompt -d 10 \
+        -m "$( colorize red 'Kexec handover failed' )" \
+        -m "$( colorize orange "${kexec_initrd##*FAILED: }" )"
+      return 1
+    fi
+    zinfo "handing the key to ${fs} in its initramfs"
+  fi
+
   # --reuse-video-type exists only in x86 kexec-tools (arm64's prints its
   # usage and fails the load)
   local video_arg=""
@@ -442,7 +459,7 @@ kexec_kernel() {
   if [ -n "${handover}" ]; then
     :
   elif ! output="$( kexec -a ${video_arg} -l "${mnt}${kernel}" \
-    --initrd="${mnt}${initramfs}" \
+    --initrd="${kexec_initrd}" \
     --command-line="${root_prefix}${fs} ${cli_args}" 2>&1 )"
   then
     zerror "unable to load ${mnt}${kernel} and ${mnt}${initramfs} into memory"
@@ -463,6 +480,8 @@ kexec_kernel() {
   fi
 
   umount_be "${mnt}"
+  # loaded into the kernel's kexec segments: the copy with the key goes
+  [ "${kexec_initrd}" = "${mnt}${initramfs}" ] || rm -f "${kexec_initrd}"
 
   while read -r _pool; do
     if is_writable "${_pool}"; then
