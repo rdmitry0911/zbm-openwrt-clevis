@@ -1,46 +1,41 @@
 From: osx-over-proxmox
-Subject: [PATCH] arm64: dts: qcom: glymur-a16: keep usb_2 on for the HDMI combo PHY clocks
+Subject: [PATCH] arm64: dts: qcom: glymur-a16: power the HDMI combo PHY's COM/AUX clock domain
 
 The A16 HDMI port is mdss_dp2 -> usb_2_qmpphy (DP on all lanes) -> PS185HDM.
-With usb_2 disabled, its GDSC stays off and the PHY's COM/AUX clock never
-runs (WARN "gcc_usb3_tert_phy_com_aux_clk status stuck at 'off'" from
-msm_dp_display_host_phy_init at boot). DP AUX on mdss_dp2 then times out
-forever, and drm_fbdev_client_hotplug holds the KMS locks during the retries:
-every KMS client waits 3-32 s (found by apple-virgl L124 in the osx-over-
-proxmox boot series). Enable usb_2 high-speed only, without a repeater, as
-the HP EliteBook X G2q does for the same HDMI path.
+The PHY's COM/AUX clock lives in the USB30_TERT GDSC, which only usb_2
+powers. usb_2 is disabled (no port, no eUSB2 repeater), so the clock is
+stuck off (WARN from msm_dp_display_host_phy_init at boot). DP AUX on
+mdss_dp2 then times out forever, and drm_fbdev_client_hotplug holds the KMS
+locks during the retries: every KMS client waits 3-32 s. apple-virgl L124
+found this with the osx-over-proxmox boot series, and it caused the VM
+panel-take storms. Give the GDSC to usb_2's eUSB2 PHY (no runtime PM, so
+genpd keeps the domain on while it is bound). Enabling usb_2 HS-only does not
+work: its dwc3 core soft reset times out.
 
 --- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-08 01:29:47.226732890 +0200
-+++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-08 01:29:47.229732950 +0200
-@@ -1487,3 +1487,31 @@
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-08 01:40:59.818059966 +0200
+@@ -1487,3 +1487,24 @@
  &cam_mclk4_default {
  	drive-strength = <6>;
  };
 +
 +/*
-+ * usb_2 is wired to no port: its combo PHY drives the HDMI bridge on all
-+ * four lanes. The controller is still enabled, high-speed only, because
-+ * the combo PHY's COM/AUX clock (gcc_usb3_tert_phy_com_aux_clk) only runs
-+ * while the controller's GDSC (usb30_tert) is on. Without it the clock is
-+ * "stuck at 'off'" when mdss_dp2 powers the PHY up, every DP AUX read on
-+ * mdss_dp2 times out, and the fbdev hotplug probe holds the KMS locks for
-+ * up to ~30 s at a time. The HP EliteBook X G2q (same SoC, same PS185 HDMI
-+ * path) needs the same dwc3 for its HDMI port. Its eUSB2 repeater (SID 11)
-+ * is not populated here.
++ * The HDMI port is mdss_dp2 -> usb_2_qmpphy (DP on all four lanes) -> PS185.
++ * The combo PHY's COM/AUX clock (gcc_usb3_tert_phy_com_aux_clk, 0xe1074) sits
++ * in the USB30_TERT GDSC (0xe1010), which only the usb_2 controller powers.
++ * usb_2 is wired to no port, and its dwc3 does not come up here: its core soft
++ * reset times out without the eUSB2 repeater, which is not populated (SID 11).
++ * The GDSC is therefore given to usb_2's eUSB2 PHY, which binds without a
++ * consumer and does no runtime PM, so genpd keeps the domain on.
++ * Without this, the clock is "stuck at 'off'", every DP AUX read on mdss_dp2
++ * times out, and the fbdev hotplug probe holds the KMS locks for 3-32 s at a
++ * time.
 + */
-+&usb_2 {
-+	phys = <&usb_2_hsphy>;
-+	phy-names = "usb2-phy";
-+	maximum-speed = "high-speed";
-+	dr_mode = "host";
-+	/delete-property/ usb-role-switch;
-+
-+	status = "okay";
-+};
-+
 +&usb_2_hsphy {
 +	vdd-supply = <&vreg_l3f_e0>;
 +	vdda12-supply = <&vreg_l4c_e0>;
++
++	power-domains = <&gcc GCC_USB30_TERT_GDSC>;
 +
 +	status = "okay";
 +};
