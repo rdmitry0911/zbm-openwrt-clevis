@@ -1,0 +1,46 @@
+From: osx-over-proxmox
+Subject: [PATCH] arm64: dts: qcom: glymur-a16: keep usb_2 on for the HDMI combo PHY clocks
+
+The A16 HDMI port is mdss_dp2 -> usb_2_qmpphy (DP on all lanes) -> PS185HDM.
+With usb_2 disabled, its GDSC stays off and the PHY's COM/AUX clock never
+runs (WARN "gcc_usb3_tert_phy_com_aux_clk status stuck at 'off'" from
+msm_dp_display_host_phy_init at boot). DP AUX on mdss_dp2 then times out
+forever, and drm_fbdev_client_hotplug holds the KMS locks during the retries:
+every KMS client waits 3-32 s (found by apple-virgl L124 in the osx-over-
+proxmox boot series). Enable usb_2 high-speed only, without a repeater, as
+the HP EliteBook X G2q does for the same HDMI path.
+
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-08 01:29:47.226732890 +0200
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-08 01:29:47.229732950 +0200
+@@ -1487,3 +1487,31 @@
+ &cam_mclk4_default {
+ 	drive-strength = <6>;
+ };
++
++/*
++ * usb_2 is wired to no port: its combo PHY drives the HDMI bridge on all
++ * four lanes. The controller is still enabled, high-speed only, because
++ * the combo PHY's COM/AUX clock (gcc_usb3_tert_phy_com_aux_clk) only runs
++ * while the controller's GDSC (usb30_tert) is on. Without it the clock is
++ * "stuck at 'off'" when mdss_dp2 powers the PHY up, every DP AUX read on
++ * mdss_dp2 times out, and the fbdev hotplug probe holds the KMS locks for
++ * up to ~30 s at a time. The HP EliteBook X G2q (same SoC, same PS185 HDMI
++ * path) needs the same dwc3 for its HDMI port. Its eUSB2 repeater (SID 11)
++ * is not populated here.
++ */
++&usb_2 {
++	phys = <&usb_2_hsphy>;
++	phy-names = "usb2-phy";
++	maximum-speed = "high-speed";
++	dr_mode = "host";
++	/delete-property/ usb-role-switch;
++
++	status = "okay";
++};
++
++&usb_2_hsphy {
++	vdd-supply = <&vreg_l3f_e0>;
++	vdda12-supply = <&vreg_l4c_e0>;
++
++	status = "okay";
++};
