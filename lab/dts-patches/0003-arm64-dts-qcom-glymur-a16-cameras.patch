@@ -1,0 +1,898 @@
+From: osx-over-proxmox
+Subject: [PATCH] arm64: dts: qcom: glymur: cameras; the Zenbook A16's RGB and IR cameras
+
+The camera nodes of omacom/omarchy-pkgs#3615 ("linux-omarchy-aarch64: bring
+up the ASUS Zenbook A16's RGB and IR cameras", merged; written for 7.3.6),
+on v7.3.5 with 0001 and 0002:
+- glymur.dtsi: CAMSS and the CSIPHY nodes (2937), the CCI controllers (2938)
+  and the camera MCLK pin states (2939), from qcom-laptops;
+- include/dt-bindings/media/video-interface-devices.h (2936, v7.4: the
+  MEDIA_ORIENTATION_* macros; the binding text is not in this tree);
+- glymur-asus-zenbook-a16-ux3607oa.dts: the PM8010 camera PMIC on the
+  redriver bus (2950, WIP as posted), the OV02C10 RGB camera on CCI1/CSIPHY4
+  (2951), the HM1092 IR camera on CCI0/CSIPHY0 with the PMH0101 flash LED as
+  its IR illuminator (2952), MCLK4 at 6 mA (2953, appended at the end of
+  the file here: upstream's tree ends elsewhere than omarchy's) and BOB1,
+  which supplies the PM8010 and PMH0101's L6B-L9B (2954).
+Authors: Bryan O'Donoghue, Jesse Casco, Kieran Bingham (see the PR).
+
+The nodes need modules that v7.3.5-1-pve does not have (osx-over-proxmox,
+out of tree): phy-qcom-mipi-csi2, qcom-camss with the PHY API and the glymur
+compatible, qcom-pm8008 and qcom-pm8008-regulator with PM8010, ov02c10 with
+the narrowed chip-ID check and hm1092; camcc-glymur with the 7.3.6 Rivian
+PLL fix for the IR camera's 24 MHz MCLK. Without them the new nodes just
+stay unbound.
+
+diff -ruN a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-07 23:26:30.922043311 +0200
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts	2026-12-07 23:26:30.923043330 +0200
+@@ -16,6 +16,8 @@
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
++#include <dt-bindings/media/video-interface-devices.h>
++#include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ 
+ /delete-node/ &pmh0104_l_e1;
+@@ -136,7 +138,7 @@
+ 			panic-indicator;
+ 		};
+ 
+-		privacy-led {
++		privacy_led: privacy-led {
+ 			function = LED_FUNCTION_INDICATOR;
+ 			color = <LED_COLOR_ID_WHITE>;
+ 			gpios = <&tlmm 111 GPIO_ACTIVE_HIGH>;
+@@ -377,6 +379,17 @@
+ 		compatible = "qcom,pmh0101-rpmh-regulators";
+ 		qcom,pmic-id = "B_E0";
+ 
++		vdd-l6-l7-supply = <&vreg_bob1_e0>;
++		vdd-l8-l9-supply = <&vreg_bob1_e0>;
++
++		/* B2B_E0 (BOB2) is not populated on this board */
++		vreg_bob1_e0: bob1 {
++			regulator-name = "vreg_bob1_e0";
++			regulator-min-microvolt = <3384000>;
++			regulator-max-microvolt = <3512000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
++		};
++
+ 		vreg_l1b_e0: ldo1 {
+ 			regulator-name = "vreg_l1b_e0";
+ 			regulator-min-microvolt = <1800000>;
+@@ -588,6 +601,128 @@
+ 	};
+ };
+ 
++
++&camss {
++	status = "okay";
++};
++
++&camss_csiphy0_inep {
++	data-lanes = <1>;
++};
++
++&camss_csiphy4_inep {
++	data-lanes = <1 2>;
++};
++
++&cci0 {
++	pinctrl-0 = <&cci0_0_default>;
++	pinctrl-1 = <&cci0_0_sleep>;
++
++	status = "okay";
++};
++
++&cci1 {
++	pinctrl-0 = <&cci1_1_default>;
++	pinctrl-1 = <&cci1_1_sleep>;
++
++	status = "okay";
++};
++
++&cci0_i2c0 {
++	camera@24 {
++		compatible = "himax,hm1092";
++		reg = <0x24>;
++
++		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
++
++		flash-leds = <&ir_led>;
++		leds = <&privacy_led>;
++		led-names = "privacy";
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <24000000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++
++		dvdd-supply = <&vreg_l4m>;
++		avdd-supply = <&vreg_l3m>;
++		dovdd-supply = <&vreg_l4m>;
++
++		pinctrl-0 = <&cam_mclk0_default>, <&cam_reset0_default>;
++		pinctrl-names = "default";
++
++		port {
++			hm1092_out_ep: endpoint {
++				data-lanes = <1>;
++				link-frequencies = /bits/ 64 <180000000>;
++				remote-endpoint = <&csiphy0_in_ep>;
++			};
++		};
++	};
++};
++
++&cci1_i2c1 {
++	camera@36 {
++		compatible = "ovti,ov02c10";
++		reg = <0x36>;
++
++		reset-gpios = <&tlmm 239 GPIO_ACTIVE_LOW>;
++
++		leds = <&privacy_led>;
++		led-names = "privacy";
++
++		clocks = <&camcc CAM_CC_MCLK4_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++
++		avdd-supply = <&vreg_l7m>;
++		dovdd-supply = <&vreg_l4m>;
++		dvdd-supply = <&vreg_l4m>;
++
++		pinctrl-0 = <&cam_mclk4_default>, <&cam_reset4_default>;
++		pinctrl-names = "default";
++
++		port {
++			ov08x40_out_ep: endpoint {
++				data-lanes = <1 2>;
++				link-frequencies = /bits/ 64 <400000000>;
++				remote-endpoint = <&csiphy4_in_ep>;
++			};
++		};
++	};
++};
++
++&csiphy0 {
++	vdda-0p9-supply = <&vreg_l1f_e1>;
++	vdda-1p2-supply = <&vreg_l4f_e1>;
++
++	status = "okay";
++};
++
++&csiphy0_in_ep {
++	bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++	clock-lanes = <0>;
++	data-lanes = <1>;
++	remote-endpoint = <&hm1092_out_ep>;
++};
++
++&csiphy4 {
++	vdda-0p9-supply = <&vreg_l1f_e1>;
++	vdda-1p2-supply = <&vreg_l4f_e1>;
++
++	status = "okay";
++};
++
++&csiphy4_in_ep {
++	bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++	clock-lanes = <0>;
++	data-lanes = <1 2>;
++	remote-endpoint = <&ov08x40_out_ep>;
++};
++
+ &gpu {
+ 	status = "okay";
+ };
+@@ -621,6 +756,50 @@
+ 
+ 	status = "okay";
+ 
++	pm8010: pmic@8 {
++	//	status = "disabled";
++		compatible = "qcom,pm8010-i2c";
++		reg = <0x8>;
++
++		reset-gpios = <&tlmm 106 GPIO_ACTIVE_LOW>;
++
++		vdd-l3-l4-supply = <&vreg_bob1_e0>;
++		// vdd-l5-supply = <&vreg_bob>;
++		// vdd-l6-supply = <&vreg_bob>;
++		vdd-l7-supply = <&vreg_bob1_e0>;
++
++		gpio-controller;
++		#gpio-cells = <2>;
++		gpio-ranges = <&pm8010 0 0 2>;
++
++		#thermal-sensor-cells = <0>;
++
++		regulators {
++			/* L1/L2 are unused */
++
++			vreg_l3m: ldo3 {
++				regulator-name = "vreg_l3m";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l4m: ldo4 {
++				regulator-name = "vreg_l4m";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++			};
++
++			/* L5/L6 are unused */
++
++			vreg_l7m: ldo7 {
++				regulator-name = "vreg_l7m";
++				// TODO: 2.9?
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++		};
++	};
++
+ 	ptn3222_1: redriver@43 {
+ 		compatible = "nxp,ptn3222";
+ 		reg = <0x43>;
+@@ -862,6 +1041,19 @@
+ 	wake-gpios = <&tlmm 154 GPIO_ACTIVE_LOW>;
+ };
+ 
++&pmh0101_flash {
++	status = "okay";
++
++	ir_led: led-0 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_IR>;
++		led-sources = <1>, <4>;
++		led-max-microamp = <350000>;
++		flash-max-microamp = <700000>;
++		flash-max-timeout-us = <1280000>;
++	};
++};
++
+ &pmh0101_gpios {
+ 	nvme_reg_en: nvme-reg-en-state {
+ 		pins = "gpio14";
+@@ -1059,6 +1251,13 @@
+ 		bias-disable;
+ 	};
+ 
++	cam_reset0_default: cam-reset0-default-state {
++		pins = "gpio109";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_indicator_en: cam-indicator-en-state {
+ 		pins = "gpio111";
+ 		function = "gpio";
+@@ -1137,6 +1336,13 @@
+ 			bias-pull-up;
+ 		};
+ 	};
++
++	cam_reset4_default: cam-reset4-default-state {
++		pins = "gpio239";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
+ };
+ 
+ &uart14 {
+@@ -1277,3 +1483,7 @@
+ 
+ 	status = "okay";
+ };
++
++&cam_mclk4_default {
++	drive-strength = <6>;
++};
+diff -ruN a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi	2026-12-07 23:26:30.915043172 +0200
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi	2026-12-07 23:26:30.917043211 +0200
+@@ -773,6 +773,50 @@
+ 		};
+ 	};
+ 
++	csiphy_mxa_opp_table: opp-table-mxa {
++		compatible = "operating-points-v2";
++
++		opp-300000000 {
++			opp-hz = /bits/ 64 <300000000>;
++			required-opps = <&rpmhpd_opp_low_svs_d1>,
++					<&rpmhpd_opp_low_svs_d1>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++			required-opps = <&rpmhpd_opp_low_svs>,
++					<&rpmhpd_opp_low_svs_d1>;
++		};
++
++		opp-480000000 {
++			opp-hz = /bits/ 64 <480000000>;
++			required-opps = <&rpmhpd_opp_low_svs>,
++					<&rpmhpd_opp_low_svs_d1>;
++		};
++	};
++
++	csiphy_mxc_opp_table: opp-table-mxc {
++		compatible = "operating-points-v2";
++
++		opp-300000000 {
++			opp-hz = /bits/ 64 <300000000>;
++			required-opps = <&rpmhpd_opp_low_svs_d1>,
++					<&rpmhpd_opp_low_svs_d1>;
++		};
++
++		opp-400000000 {
++			opp-hz = /bits/ 64 <400000000>;
++			required-opps = <&rpmhpd_opp_low_svs>,
++					<&rpmhpd_opp_low_svs>;
++		};
++
++		opp-480000000 {
++			opp-hz = /bits/ 64 <480000000>;
++			required-opps = <&rpmhpd_opp_low_svs>,
++					<&rpmhpd_opp_low_svs>;
++		};
++	};
++
+ 	soc: soc@0 {
+ 		compatible = "simple-bus";
+ 		#address-cells = <2>;
+@@ -4938,6 +4982,356 @@
+ 			status = "disabled";
+ 		};
+ 
++		cci0: cci@ac15000 {
++			compatible = "qcom,glymur-cci", "qcom,msm8996-cci";
++			reg = <0x0 0x0ac15000 0x0 0x1000>;
++
++			interrupts = <GIC_SPI 456 IRQ_TYPE_EDGE_RISING>;
++
++			clocks = <&camcc CAM_CC_CPAS_AHB_CLK>,
++				 <&camcc CAM_CC_CCI_0_CLK>;
++			clock-names = "ahb",
++				      "cci";
++
++			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
++
++			pinctrl-0 = <&cci0_0_default>, <&cci0_1_default>;
++			pinctrl-1 = <&cci0_0_sleep>, <&cci0_1_sleep>;
++			pinctrl-names = "default", "sleep";
++
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			status = "disabled";
++
++			cci0_i2c0: i2c-bus@0 {
++				reg = <0>;
++				clock-frequency = <400000>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++
++			cci0_i2c1: i2c-bus@1 {
++				reg = <1>;
++				clock-frequency = <400000>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++		};
++
++		cci1: cci@ac16000 {
++			compatible = "qcom,glymur-cci", "qcom,msm8996-cci";
++			reg = <0x0 0x0ac16000 0x0 0x1000>;
++
++			interrupts = <GIC_SPI 859 IRQ_TYPE_EDGE_RISING>;
++
++			clocks = <&camcc CAM_CC_CPAS_AHB_CLK>,
++				 <&camcc CAM_CC_CCI_1_CLK>;
++			clock-names = "ahb",
++				      "cci";
++
++			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
++
++			pinctrl-0 = <&cci1_0_default>, <&cci1_1_default>;
++			pinctrl-1 = <&cci1_0_sleep>, <&cci1_1_sleep>;
++			pinctrl-names = "default", "sleep";
++
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			status = "disabled";
++
++			cci1_i2c0: i2c-bus@0 {
++				reg = <0>;
++				clock-frequency = <400000>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++
++			cci1_i2c1: i2c-bus@1 {
++				reg = <1>;
++				clock-frequency = <400000>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++		};
++
++		camss: isp@acb6000 {
++			compatible = "qcom,glymur-camss";
++
++			reg = <0x0 0x0acb6000 0x0 0x1000>,
++			      <0x0 0x0acb7000 0x0 0x2000>,
++			      <0x0 0x0acb9000 0x0 0x2000>,
++			      <0x0 0x0acbb000 0x0 0x2000>,
++			      <0x0 0x0acc6000 0x0 0x1000>,
++			      <0x0 0x0acca000 0x0 0x1000>,
++			      <0x0 0x0acf6000 0x0 0x1000>,
++			      <0x0 0x0acf7000 0x0 0x1000>,
++			      <0x0 0x0acf8000 0x0 0x1000>,
++			      <0x0 0x0ac62000 0x0 0xf000>,
++			      <0x0 0x0ac71000 0x0 0xf000>,
++			      <0x0 0x0acc7000 0x0 0x2000>,
++			      <0x0 0x0accb000 0x0 0x2000>;
++			reg-names = "csid_wrapper",
++				    "csid0",
++				    "csid1",
++				    "csid2",
++				    "csid_lite0",
++				    "csid_lite1",
++				    "csitpg0",
++				    "csitpg1",
++				    "csitpg2",
++				    "vfe0",
++				    "vfe1",
++				    "vfe_lite0",
++				    "vfe_lite1";
++
++			clocks = <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
++				 <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
++				 <&camcc CAM_CC_CORE_AHB_CLK>,
++				 <&camcc CAM_CC_CPAS_AHB_CLK>,
++				 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
++				 <&camcc CAM_CC_CPAS_IFE_0_CLK>,
++				 <&camcc CAM_CC_CPAS_IFE_1_CLK>,
++				 <&camcc CAM_CC_CPAS_IFE_LITE_CLK>,
++				 <&camcc CAM_CC_CSID_CLK>,
++				 <&camcc CAM_CC_CSID_CSIPHY_RX_CLK>,
++				 <&gcc GCC_CAMERA_HF_AXI_CLK>,
++				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
++				 <&camcc CAM_CC_IFE_0_CLK>,
++				 <&camcc CAM_CC_IFE_0_FAST_AHB_CLK>,
++				 <&camcc CAM_CC_IFE_1_CLK>,
++				 <&camcc CAM_CC_IFE_1_FAST_AHB_CLK>,
++				 <&camcc CAM_CC_IFE_LITE_CLK>,
++				 <&camcc CAM_CC_IFE_LITE_AHB_CLK>,
++				 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>,
++				 <&camcc CAM_CC_IFE_LITE_CSID_CLK>;
++			clock-names = "camnoc_nrt_axi",
++				      "camnoc_rt_axi",
++				      "core_ahb",
++				      "cpas_ahb",
++				      "cpas_fast_ahb",
++				      "cpas_vfe0",
++				      "cpas_vfe1",
++				      "cpas_vfe_lite",
++				      "csid",
++				      "csid_csiphy_rx",
++				      "gcc_axi_hf",
++				      "gcc_axi_sf",
++				      "vfe0",
++				      "vfe0_fast_ahb",
++				      "vfe1",
++				      "vfe1_fast_ahb",
++				      "vfe_lite",
++				      "vfe_lite_ahb",
++				      "vfe_lite_cphy_rx",
++				      "vfe_lite_csid";
++
++			interrupts = <GIC_SPI 601 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 603 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 431 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 457 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 436 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 270 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 271 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 458 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 860 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "csid0",
++					  "csid1",
++					  "csid2",
++					  "csid_lite0",
++					  "csid_lite1",
++					  "vfe0",
++					  "vfe1",
++					  "vfe_lite0",
++					  "vfe_lite1";
++
++			interconnects = <&hsc_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
++					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
++					<&mmss_noc MASTER_CAMNOC_HF QCOM_ICC_TAG_ALWAYS
++					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
++					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
++					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
++					<&mmss_noc MASTER_CAMNOC_ICP QCOM_ICC_TAG_ALWAYS
++					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
++			interconnect-names = "ahb",
++					     "hf_mnoc",
++					     "sf_mnoc",
++					     "sf_icp_mnoc";
++
++			iommus = <&apps_smmu 0x800 0x20>;
++
++			power-domains = <&camcc CAM_CC_IFE_0_GDSC>,
++					<&camcc CAM_CC_IFE_1_GDSC>,
++					<&camcc CAM_CC_TITAN_TOP_GDSC>;
++			power-domain-names = "ife0",
++					     "ife1",
++					     "top";
++
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					camss_csiphy0_inep: endpoint {
++						remote-endpoint = <&csiphy0_out_ep>;
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					camss_csiphy1_inep: endpoint {
++						remote-endpoint = <&csiphy1_out_ep>;
++					};
++				};
++
++				port@3 {
++					reg = <3>;
++
++					camss_csiphy4_inep: endpoint {
++						remote-endpoint = <&csiphy4_out_ep>;
++					};
++				};
++			};
++		};
++
++		csiphy0: phy@ace4000 {
++			compatible = "qcom,glymur-csi2-phy", "qcom,x1e80100-csi2-phy";
++			reg = <0x0 0x0ace4000 0x0 0x2000>;
++
++			clocks = <&camcc CAM_CC_CSIPHY0_CLK>,
++				 <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
++				 <&camcc CAM_CC_CORE_AHB_CLK>;
++			clock-names = "core",
++				      "timer",
++				      "ahb";
++
++			interrupts = <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>;
++
++			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>,
++					<&rpmhpd RPMHPD_MMCX>,
++					<&rpmhpd RPMHPD_MXC>;
++			power-domain-names = "top",
++					     "mmcx",
++					     "mx";
++
++			operating-points-v2 = <&csiphy_mxc_opp_table>;
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					csiphy0_in_ep: endpoint {
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					csiphy0_out_ep: endpoint {
++						remote-endpoint = <&camss_csiphy0_inep>;
++					};
++				};
++			};
++		};
++
++		csiphy1: phy@ace6000 {
++			compatible = "qcom,glymur-csi2-phy", "qcom,x1e80100-csi2-phy";
++			reg = <0x0 0x0ace6000 0x0 0x2000>;
++
++			clocks = <&camcc CAM_CC_CSIPHY1_CLK>,
++				 <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
++				 <&camcc CAM_CC_CORE_AHB_CLK>;
++			clock-names = "core",
++				      "timer",
++				      "ahb";
++
++			interrupts = <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>;
++
++			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>,
++					<&rpmhpd RPMHPD_MMCX>,
++					<&rpmhpd RPMHPD_MXC>;
++			power-domain-names = "top",
++					     "mmcx",
++					     "mx";
++
++			operating-points-v2 = <&csiphy_mxc_opp_table>;
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					csiphy1_in_ep: endpoint {
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					csiphy1_out_ep: endpoint {
++						remote-endpoint = <&camss_csiphy1_inep>;
++					};
++				};
++			};
++		};
++
++		csiphy4: phy@acec000 {
++			compatible = "qcom,glymur-csi2-phy", "qcom,x1e80100-csi2-phy";
++			reg = <0x0 0x0acec000 0x0 0x2000>;
++
++			clocks = <&camcc CAM_CC_CSIPHY4_CLK>,
++				 <&camcc CAM_CC_CSI4PHYTIMER_CLK>,
++				 <&camcc CAM_CC_CORE_AHB_CLK>;
++			clock-names = "core",
++				      "timer",
++				      "ahb";
++
++			interrupts = <GIC_SPI 122 IRQ_TYPE_EDGE_RISING>;
++
++			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>,
++					<&rpmhpd RPMHPD_MMCX>,
++					<&rpmhpd RPMHPD_MX>;
++			power-domain-names = "top",
++					     "mmcx",
++					     "mx";
++
++			operating-points-v2 = <&csiphy_mxa_opp_table>;
++			status = "disabled";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					csiphy4_in_ep: endpoint {
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					csiphy4_out_ep: endpoint {
++						remote-endpoint = <&camss_csiphy4_inep>;
++					};
++				};
++			};
++		};
++
+ 		camcc: clock-controller@ade0000 {
+ 			compatible = "qcom,glymur-camcc";
+ 			reg = <0x0 0x0ade0000 0x0 0x20000>;
+@@ -6447,6 +6841,169 @@
+ 					bias-disable;
+ 				};
+ 			};
++
++			cam_mclk0_default: cam-mclk0-default-state {
++				pins = "gpio96";
++				function = "cam_mclk";
++				drive-strength = <2>;
++				bias-disable;
++			};
++
++			cam_mclk1_default: cam-mclk1-default-state {
++				pins = "gpio97";
++				function = "cam_mclk";
++				drive-strength = <2>;
++				bias-disable;
++			};
++
++			cam_mclk2_default: cam-mclk2-default-state {
++				pins = "gpio98";
++				function = "cam_mclk";
++				drive-strength = <2>;
++				bias-disable;
++			};
++
++			cam_mclk3_default: cam-mclk3-default-state {
++				pins = "gpio99";
++				function = "cam_mclk";
++				drive-strength = <2>;
++				bias-disable;
++			};
++
++			cam_mclk4_default: cam-mclk4-default-state {
++				pins = "gpio100";
++				function = "cam_asc_mclk4";
++				drive-strength = <2>;
++				bias-disable;
++			};
++
++			cci0_0_default: cci0-0-default-state {
++				sda-pins {
++					pins = "gpio101";
++					function = "cci_i2c_sda";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++
++				scl-pins {
++					pins = "gpio102";
++					function = "cci_i2c_scl";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++			};
++
++			cci0_0_sleep: cci0-0-sleep-state {
++				sda-pins {
++					pins = "gpio101";
++					function = "cci_i2c_sda";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++
++				scl-pins {
++					pins = "gpio102";
++					function = "cci_i2c_scl";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++			};
++
++			cci0_1_default: cci0-1-default-state {
++				sda-pins {
++					pins = "gpio103";
++					function = "cci_i2c_sda";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++
++				scl-pins {
++					pins = "gpio104";
++					function = "cci_i2c_scl";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++			};
++
++			cci0_1_sleep: cci0-1-sleep-state {
++				sda-pins {
++					pins = "gpio103";
++					function = "cci_i2c_sda";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++
++				scl-pins {
++					pins = "gpio104";
++					function = "cci_i2c_scl";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++			};
++
++			cci1_0_default: cci1-0-default-state {
++				sda-pins {
++					pins = "gpio105";
++					function = "cci_i2c_sda";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++
++				scl-pins {
++					pins = "gpio106";
++					function = "cci_i2c_scl";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++			};
++
++			cci1_0_sleep: cci1-0-sleep-state {
++				sda-pins {
++					pins = "gpio105";
++					function = "cci_i2c_sda";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++
++				scl-pins {
++					pins = "gpio106";
++					function = "cci_i2c_scl";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++			};
++
++			cci1_1_default: cci1-1-default-state {
++				sda-pins {
++					pins = "gpio235";
++					function = "asc_cci";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++
++				scl-pins {
++					pins = "gpio236";
++					function = "asc_cci";
++					drive-strength = <2>;
++					bias-pull-up = <2200>;
++				};
++			};
++
++			cci1_1_sleep: cci1-1-sleep-state {
++				sda-pins {
++					pins = "gpio235";
++					function = "asc_cci";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++
++				scl-pins {
++					pins = "gpio236";
++					function = "asc_cci";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++			};
+ 		};
+ 
+ 		ctcu@10001000 {
+diff -ruN a/include/dt-bindings/media/video-interface-devices.h b/include/dt-bindings/media/video-interface-devices.h
+--- a/include/dt-bindings/media/video-interface-devices.h	1970-01-01 02:00:00.000000000 +0200
++++ b/include/dt-bindings/media/video-interface-devices.h	2026-12-07 23:26:30.926043390 +0200
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR MIT) */
++/*
++ * Copyright (C) 2026 Kieran Bingham <kieran.bingham@ideasonboard.com>
++ */
++
++#ifndef __DT_BINDINGS_MEDIA_VIDEO_INTERFACE_DEVICES_H__
++#define __DT_BINDINGS_MEDIA_VIDEO_INTERFACE_DEVICES_H__
++
++#define MEDIA_ORIENTATION_FRONT		0
++#define MEDIA_ORIENTATION_BACK		1
++#define MEDIA_ORIENTATION_EXTERNAL	2
++
++#endif /* __DT_BINDINGS_MEDIA_VIDEO_INTERFACE_DEVICES_H__ */
