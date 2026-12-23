@@ -270,6 +270,9 @@ parsing.
   - `0`: `login -f root` autologin on local console
 
 `owrt.ttylogin=0` is insecure and should be treated as a debug-only mode.
+Only `0`, `n`, `no`, `false` or `off` turn the login off; any other value keeps
+it on, and it is on from the first console prompt (static `/etc/config/system`,
+fail-closed `login.sh`), not only after `zbm-kcl-setup` has run.
 
 ### `owrt.autostart`
 

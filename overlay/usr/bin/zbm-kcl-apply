@@ -675,7 +675,12 @@ unblock_wireless_rfkill
 [ -n "${clevis_decrypt}" ] || clevis_decrypt=yes
 [ -n "${clevis_pcr_ids}" ] || clevis_pcr_ids=1,4,5,7,9
 [ -n "${host_name}" ] || host_name=openwrt-zbm
-[ -n "${tty_login}" ] || tty_login=1
+# fail closed: only an explicit 0 / n / no / false / off turns the console login off (debug only); anything else,
+# a typo or an empty value included, keeps it on
+case "${tty_login,,}" in
+  0|n|no|false|off) tty_login=0 ;;
+  *) tty_login=1 ;;
+esac
 autostart="$(normalize_yes_no "${autostart}" || true)"
 [ -n "${autostart}" ] || autostart=n
 if [ "${clevis_store}" = "vfat" ] && [ -z "${clevis_file_location}" ]; then

@@ -1,0 +1,8 @@
+# Static default until zbm-kcl-setup writes the real one from owrt.* options: console login required.
+config system
+	option hostname 'openwrt-zbm'
+	option timezone 'GMT0'
+	option zonename 'UTC'
+	option ttylogin '1'
+	option log_size '128'
+	option urandom_seed '0'

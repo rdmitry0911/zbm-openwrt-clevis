@@ -122,13 +122,20 @@ That means:
 
 ### Unauthorized access to fallback OpenWrt
 
-The image now defaults to:
+The image defaults to:
 
-- `ttylogin=1`
-- locked `root` in the static image
+- a static `/etc/config/system` with `ttylogin=1`;
+- its own `/usr/libexec/login.sh` (fail closed): password-less root only when
+  `zbm-kcl-setup` has finished and `owrt.ttylogin=0` asked for it, and no
+  console login at all while `root` has no password hash.
 
 Access becomes possible only after a valid password hash or SSH key is applied
 from `kcl`.
+
+Before 2026-12-23 the image relied on `zbm-kcl-setup` (rc.d S19) to write
+`ttylogin`, kept OpenWrt's `login.sh` (`login -f root` unless `ttylogin=1`) and
+an empty root password: a console opened before S19 was a root shell, which
+could unseal the pool key from the TPM.
 
 In the validated image, leaving the donor `ZBM` TUI by `Ctrl-C` returns to the
 protected OpenWrt system rather than exposing a recovery shell.

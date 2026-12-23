@@ -576,6 +576,14 @@ validate_rootfs() {
     missing=1
   fi
 
+  # the console must ask for a password from the first prompt on (OpenWrt's login.sh lets root in until
+  # zbm-kcl-setup has written ttylogin)
+  if ! grep -qs 'fail closed' "${rootdir}/usr/libexec/login.sh" ||
+     ! grep -qs "option ttylogin '1'" "${rootdir}/etc/config/system"; then
+    printf 'console login is not fail-closed (usr/libexec/login.sh, etc/config/system)\n' >&2
+    missing=1
+  fi
+
   if ! grep -Rqs 'owrt.autostart' "${rootdir}/usr/bin/zbm-kcl-apply"; then
     printf 'missing login autostart KCL support in zbm-kcl-apply\n' >&2
     missing=1
