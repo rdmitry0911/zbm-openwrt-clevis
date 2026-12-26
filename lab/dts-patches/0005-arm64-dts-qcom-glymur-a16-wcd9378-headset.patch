@@ -1,0 +1,265 @@
+From: osx-over-proxmox
+Subject: [PATCH] arm64: dts: qcom: glymur-a16: WCD9378 headset codec (headphones, headset mic)
+
+Backport of Srinivas Kandagatla's "arm64: qcom: enable WCD9378 headset and
+DisplayPort audio on Glymur boards" v2 (applied for v7.5), patches 1/7 and 5/7:
+
+- glymur.dtsi (1/7, unchanged): the LPASS RX/TX macros, the LPASS AUDIOCC and
+  LPASSCC reset controllers, and the RX (swr1) and TX (swr2) SoundWire
+  controllers with the WCD9378 port shaping, all disabled.
+- the A16 board (5/7, adapted to v7.3.5): swr2 is the SDCA primary with the
+  WCD9378 at 0,3, swr1 the multi-master dependent carrying data lanes 2/3,
+  and the "WCD Playback" (RX_CODEC_DMA_RX_0) and "WCD Capture"
+  (TX_CODEC_DMA_TX_3) links. v7.3.5 names the supplies vreg_l15b_e0 and
+  vreg_l18b_e0 (linux-next: vreg_l15b0, vreg_l18b0) and already has
+  vreg_bob1_e0 (3.384-3.512 V, it also feeds LDOs 6-9), so 5/7's new bob1
+  node is left out; the codec only enables its mic-bias supply. The reset
+  pin state goes after the cameras' states (0003).
+
+The DisplayPort audio links (6/7) are not part of this. Windows' ACPI (\_SB.
+ADSP.ADCM.ASCD) also lists TLMM GPIO 2 for the codec; no upstream binding or
+driver knows a second GPIO, so it is not described.
+
+Needs (tools/wcd9378-headset in osx-over-proxmox): soundwire-qcom with
+multi-master support, snd-soc-lpass-rx-macro with LPASS codec version 2.9,
+lpasscc-glymur, the SDCA class modules and snd-soc-wcd9378. Without them swr1,
+swr2 and the macros defer or fail, and the sound card (which waits for every
+link) does not come up: the speakers go silent too. Install the modules first.
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a16-ux3607oa.dts
+@@ -295,7 +295,10 @@
+ 				"WooferRight IN", "WSA2 WSA_SPK1 OUT",
+ 				"TweeterRight IN", "WSA2 WSA_SPK2 OUT",
+ 				"VA DMIC0", "vdd-micb",
+-				"VA DMIC1", "vdd-micb";
++				"VA DMIC1", "vdd-micb",
++				"IT 41 Playback", "HPHL_OUT",
++				"IT 41 Playback", "HPHR_OUT",
++				"TX SWR_INPUT1", "OT 36 Capture";
+ 
+ 		va-dai-link {
+ 			link-name = "VA Capture";
+@@ -331,6 +334,38 @@
+ 				sound-dai = <&q6apm>;
+ 			};
+ 		};
++
++		wcd-playback-dai-link {
++			link-name = "WCD Playback";
++
++			cpu {
++				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
++			};
++
++			codec {
++				sound-dai = <&wcd9378c 0>, <&swr2 0>, <&lpass_rxmacro 0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
++		wcd-capture-dai-link {
++			link-name = "WCD Capture";
++
++			cpu {
++				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
++			};
++
++			codec {
++				sound-dai = <&wcd9378c 18>, <&swr2 1>, <&lpass_txmacro 0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
+ 	};
+ 
+ 	wlan-connector {
+@@ -1152,6 +1187,45 @@
+ 	};
+ };
+ 
++/* WCD9378 multi-master: swr2 primary + swr1 dependent (DATA lanes 2/3). */
++&swr1 {
++	num-lanes = <2>;
++
++	qcom,multi-master-mode = "dependent";
++	qcom,multi-master-peer = <&swr2 0>;
++
++	status = "okay";
++};
++
++&swr2 {
++	num-lanes = <2>;
++
++	qcom,multi-master-mode = "primary";
++	qcom,multi-master-peer = <&swr1 5>;
++
++	status = "okay";
++
++	wcd9378c: codec@0,3 {
++		compatible = "sdw20217011000";
++		reg = <0 3>;
++
++		pinctrl-0 = <&wcd_default>;
++		pinctrl-names = "default";
++
++		reset-gpios = <&tlmm 191 GPIO_ACTIVE_LOW>;
++
++		vdd-buck-supply = <&vreg_l15b_e0>;
++		vdd-rxtx-supply = <&vreg_l15b_e0>;
++		vdd-io-supply = <&vreg_l18b_e0>;
++		vdd-mic-bias-supply = <&vreg_bob1_e0>;
++
++		#sound-dai-cells = <1>;
++
++		qcom,sdca-compliant;
++		qcom,port-mapping = <2 2 3 4 5 6 7 8>;
++	};
++};
++
+ &tcsr {
+ 	vdda-qrefrpt0-0p9-supply = <&vreg_l2f_e1>;
+ 	vdda-qrefrpt1-0p9-supply = <&vreg_l2f_e1>;
+@@ -1343,6 +1417,14 @@
+ 		drive-strength = <2>;
+ 		bias-disable;
+ 	};
++
++	wcd_default: wcd-reset-n-active-state {
++		pins = "gpio191";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
+ };
+ 
+ &uart14 {
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -4283,6 +4283,66 @@
+ 			};
+ 		};
+ 
++		lpass_rxmacro: codec@6a70000 {
++			compatible = "qcom,glymur-lpass-rx-macro", "qcom,sm8550-lpass-rx-macro";
++			reg = <0 0x06a70000 0 0x1000>;
++			clocks = <&q6prmcc LPASS_CLK_ID_RX_CORE_TX_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&lpass_vamacro>;
++			clock-names = "mclk",
++				      "macro",
++				      "dcodec",
++				      "fsgen";
++
++			#clock-cells = <0>;
++			clock-output-names = "mclk";
++			#sound-dai-cells = <1>;
++		};
++
++		swr1: soundwire@6a80000 {
++			compatible = "qcom,soundwire-v3.1.0";
++			reg = <0 0x06a80000 0 0x10000>;
++			clocks = <&lpass_rxmacro>;
++			clock-names = "iface";
++			interrupts = <GIC_SPI 155 IRQ_TYPE_LEVEL_HIGH>;
++			label = "RX";
++
++			pinctrl-0 = <&rx_swr_active>;
++			pinctrl-names = "default";
++
++			resets = <&lpass_audiocc 0>;
++			reset-names = "swr_audio_cgcr";
++
++			#address-cells = <2>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		lpass_txmacro: codec@6a90000 {
++			compatible = "qcom,glymur-lpass-tx-macro", "qcom,sm8550-lpass-tx-macro";
++			reg = <0 0x06a90000 0 0x1000>;
++			clocks = <&q6prmcc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++				 <&lpass_vamacro>;
++			clock-names = "mclk",
++				      "macro",
++				      "dcodec",
++				      "fsgen";
++
++			#clock-cells = <0>;
++			clock-output-names = "mclk";
++			#sound-dai-cells = <1>;
++		};
++
++		lpass_audiocc: clock-controller@6a94000 {
++			compatible = "qcom,glymur-lpassaudiocc";
++			reg = <0 0x06a94000 0 0x1000>;
++			#clock-cells = <1>;
++			#reset-cells = <1>;
++		};
++
+ 		swr0: soundwire@6c80000 {
+ 			compatible = "qcom,soundwire-v3.1.0";
+ 			reg = <0x0 0x06c80000 0x0 0x10000>;
+@@ -4386,6 +4446,37 @@
+ 			#interconnect-cells = <2>;
+ 		};
+ 
++		swr2: soundwire@7630000 {
++			compatible = "qcom,soundwire-v3.1.0";
++			reg = <0 0x07630000 0 0x10000>;
++			interrupts = <GIC_SPI 761 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&lpass_txmacro>;
++			clock-names = "iface";
++			label = "TX";
++
++			resets = <&lpasscc 0>;
++			reset-names = "swr_audio_cgcr";
++
++			pinctrl-0 = <&tx_swr_active>;
++			pinctrl-names = "default";
++
++			qcom,ports-sinterval-low =	/bits/ 8 <0x00 0x01 0x03 0x03 0x00 0x03 0x1f 0x1f 0 0 0 0 0 0>;
++			qcom,ports-offset1 =		/bits/ 8 <0x00 0x01 0x02 0x00 0x00 0x00 0x00 0x0b 0 0 0 0 0 0>;
++			qcom,ports-offset2 =		/bits/ 8 <0x00 0x00 0x00 0x00 0xff 0x00 0x00 0x0b 0 0 0 0 0 0>;
++			qcom,ports-hstart =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0x00 0x00 0x00 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-hstop =		/bits/ 8 <0xff 0x0f 0xff 0xff 0xff 0x0f 0x0f 0x0f 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-word-length =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0x01 0x07 0x04 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0x00 0x01 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
++			qcom,ports-lane-control =	/bits/ 8 <0xff 0x01 0x00 0x01 0xff 0x03 0x02 0x02 0xff 0xff 0xff 0xff 0xff 0xff>;
++
++			#address-cells = <2>;
++			#size-cells = <0>;
++			#sound-dai-cells = <1>;
++
++			status = "disabled";
++		};
++
+ 		lpass_vamacro: codec@7660000 {
+ 			compatible = "qcom,glymur-lpass-va-macro", "qcom,sm8550-lpass-va-macro";
+ 			reg = <0x0 0x07660000 0x0 0x2000>;
+@@ -4401,6 +4492,13 @@
+ 			#sound-dai-cells = <1>;
+ 		};
+ 
++		lpasscc: clock-controller@7680000 {
++			compatible = "qcom,glymur-lpasscc";
++			reg = <0 0x07680000 0 0x10000>;
++			#clock-cells = <1>;
++			#reset-cells = <1>;
++		};
++
+ 		lpass_tlmm: pinctrl@7760000 {
+ 			compatible = "qcom,glymur-lpass-lpi-pinctrl", "qcom,sm8650-lpass-lpi-pinctrl";
+ 			reg = <0x0 0x07760000 0x0 0x20000>;
