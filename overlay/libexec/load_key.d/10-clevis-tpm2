@@ -255,6 +255,9 @@ kcl_get()
                                 [ -n "${value}" ] && { printf '%s' "${value}"; return 0; }
                                 [ -n "${ZBM_HOST:-}" ] && { printf '%s' "${ZBM_HOST}"; return 0; }
                                 ;;
+                        clevis.tag)
+                                [ -n "${ZBM_CLEVIS_TAG:-}" ] && { printf '%s' "${ZBM_CLEVIS_TAG}"; return 0; }
+                                ;;
                         clevis.CHAT_ID)
                                 [ -n "${ZBM_CLEVIS_CHAT_ID:-}" ] && { printf '%s' "${ZBM_CLEVIS_CHAT_ID}"; return 0; }
                                 ;;
@@ -702,11 +705,24 @@ read_efivar_payload()
   '
 }
 
+# The seal's name. clevis.tag names it instead of the encryption root: two
+# boot entries on one pool (two systems side by side) each keep a seal of
+# their own, which the other entry's reseal never overwrites.
 clevis_store_tag()
 {
   local dataset="$1"
+  local tag
 
-  printf '%s' "${dataset}" | sed 's/[^A-Za-z0-9_.-]/_/g'
+  tag="$(kcl_get clevis.tag || true)"
+  [ -n "${tag}" ] || tag="${dataset}"
+  printf '%s' "${tag}" | sed 's/[^A-Za-z0-9_.-]/_/g'
+}
+
+# The generic seal (ClevisJWE, Clevis.JWE) is shared by every entry: an entry
+# with clevis.tag leaves it to the others.
+clevis_writes_generic()
+{
+  [ -z "$(kcl_get clevis.tag || true)" ]
 }
 
 efivar_jwe_name()
@@ -844,7 +860,9 @@ write_efivar_payload_for()
 
   rc=0
   write_single_efivar_payload "$(efivar_jwe_name "${dataset}" "${suffix}")" "${src}" || rc=1
-  write_single_efivar_payload "$(generic_efivar_jwe_name "${suffix}")" "${src}" || rc=1
+  if clevis_writes_generic; then
+    write_single_efivar_payload "$(generic_efivar_jwe_name "${suffix}")" "${src}" || rc=1
+  fi
   return "${rc}"
 }
 
@@ -1013,6 +1031,7 @@ write_jwe_store_generic_file()
   local src="$1"
   local suffix="${2:-}"
 
+  clevis_writes_generic || return 0
   write_jwe_store_file "${src}" "Clevis.JWE${suffix}"
 }
 

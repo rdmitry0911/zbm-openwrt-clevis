@@ -636,6 +636,7 @@ clevis_decrypt="$(kget clevis.decrypt owrt.clevis_decrypt || true)"
 clevis_store="$(kget clevis.store owrt.clevis_store || true)"
 clevis_file_location="$(kget clevis.file_location owrt.clevis_file_location || true)"
 clevis_pcr_ids="$(kget clevis.pcr_ids owrt.clevis_pcr_ids || true)"
+clevis_tag="$(kget clevis.tag owrt.clevis_tag || true)"
 clevis_reseal_key_fwcfg="$(kget clevis.reseal_key_fwcfg owrt.clevis_reseal_key_fwcfg || true)"
 clevis_reseal_key_blockdev="$(kget clevis.reseal_key_blockdev owrt.clevis_reseal_key_blockdev || true)"
 clevis_chat_id="$(kget clevis.CHAT_ID || true)"
@@ -868,6 +869,7 @@ write_env_file /run/zbm-runtime/kcl.env \
   ZBM_CLEVIS_STORE "${clevis_store}" \
   ZBM_CLEVIS_FILE_LOCATION "${clevis_file_location}" \
   ZBM_CLEVIS_PCR_IDS "${clevis_pcr_ids}" \
+  ZBM_CLEVIS_TAG "${clevis_tag}" \
   ZBM_CLEVIS_RESEAL_KEY_FWCFG "${clevis_reseal_key_fwcfg}" \
   ZBM_CLEVIS_RESEAL_KEY_BLOCKDEV "${clevis_reseal_key_blockdev}" \
   ZBM_CLEVIS_CHAT_ID "${clevis_chat_id}" \
