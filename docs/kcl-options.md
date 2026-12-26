@@ -92,6 +92,24 @@ For the currently validated project configuration, `1,4,5,7,9` is the intended
 set. In this chain it covers the relevant external `rEFInd` `kcl`, so changing
 those arguments must break automatic unlock until a new reseal is done.
 
+### `clevis.tag`
+
+- Alias: `owrt.clevis_tag`
+- Value format: a name; characters other than `A-Za-z0-9_.-` become `_`
+- Example: `rpool/ROOT/pve-1`
+- Default: empty (the seal is named after the encryption root)
+- Consumer: `zbm-kcl-apply`, `load_key` hook
+- Meaning: names the seal: `ClevisJWE_<tag>` (efi store) or `Clevis.<tag>.JWE`
+  (vfat store), and the generic `ClevisJWE` / `Clevis.JWE` copy is not written
+
+Two boot entries that unlock the same pool (two systems side by side on one
+encrypted pool, each with its own `rEFInd` entry and so its own PCR 4/9) need
+seals of their own: without a tag both write `ClevisJWE_<encryption root>` and
+the generic copy, and each reseal destroys the other entry's seal. An entry
+with a tag reads its own seal first, then the generic one, then every other
+`ClevisJWE_*`; a seal made for the other entry fails its PCR policy, which does
+not count towards the TPM's dictionary-attack lockout.
+
 ### `clevis.reseal_key_fwcfg`
 
 - Alias: `owrt.clevis_reseal_key_fwcfg`
