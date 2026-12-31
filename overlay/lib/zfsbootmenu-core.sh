@@ -302,10 +302,13 @@ mount_be_boot() {
 
   [ -d "${mnt}/boot" ] || mkdir -p "${mnt}/boot"
 
+  # only under the encryption root of the BE: a kernel from outside is not its
+  # kernel, and must not hide the right one either
   leaf="${fs##*/}"
   bootfs="$(
-    zfs list -H -o name,mountpoint 2>/dev/null | awk -v leaf="${leaf}" '
-      $2 == "/boot" && $1 ~ ("/" leaf "$") { print $1; exit }
+    zfs list -H -o name,mountpoint,encryptionroot 2>/dev/null | awk -F'\t' -v fs="${fs}" -v leaf="/${leaf}" \
+      -v root="$(zfs get -H -o value encryptionroot "${fs}")" '
+      $2 == "/boot" && $3 == root && ($1 == fs "/boot" || substr($1, length($1) - length(leaf) + 1) == leaf) { print $1; exit }
     '
   )"
 
@@ -320,12 +323,6 @@ mount_be_boot() {
   then
     zdebug "${bootfs} already mounted at ${mnt}/boot"
     return 0
-  fi
-
-  # a kernel from outside the BE's encryption root is not the BE's kernel
-  if [ "$(zfs get -H -o value encryptionroot "${bootfs}")" != "$(zfs get -H -o value encryptionroot "${fs}")" ]; then
-    zerror "${bootfs} (/boot) is not under the encryption root of ${fs}, ignored"
-    return 1
   fi
 
   zdebug "mounting separate boot dataset ${bootfs} at ${mnt}/boot"

@@ -29,5 +29,5 @@ if ! grep -q '^root:[^:]' /etc/shadow 2>/dev/null; then
 	exit 1
 fi
 
-# root is the only account: ask for the password only
-exec /bin/login root
+# not "login root": after a typo busybox asks for the name, and a password typed there is shown
+exec /bin/login

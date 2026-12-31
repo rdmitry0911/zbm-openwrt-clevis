@@ -97,6 +97,7 @@ if [ "${menu_timeout:-0}" -ge 0 ] && [ -n "${BOOTFS}" ]; then
         exit 1
       elif [ "${auto_boot}" = "1" ]; then
         zdebug "auto boot failed to find kernels for ${BOOTFS}"
+        ( source /lib/zbm-notify.sh; zbm_refused "${BOOTFS}" "No kernel in its /boot (a /boot outside its encryption root does not count)." )
         exit 1
       else
         ui_print "\n $( ui_warn "No kernel in /boot of ${BOOTFS}." )"

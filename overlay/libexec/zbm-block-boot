@@ -327,7 +327,8 @@ while ! find_systems; do
   fi
   : >"${W}/by-pass"
   zbm_wipe "${W}/pass"
-  lines=()
+  # shown only if the next look finds nothing either
+  lines=("No system${ZBM_AUTO_ROOT:+ ${ZBM_AUTO_ROOT}} on what is unlocked; it may be on this volume.")
   lvm_up
   # mounts of the last look
   for m in $(awk -v w="${W}/mnt/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r); do umount "${m}"; done

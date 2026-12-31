@@ -60,6 +60,7 @@ The result is a split design:
 - [lab/refind-esp.sh](lab/refind-esp.sh): `rEFInd` ESP generator for the lab
 - [lab/create-ubuntu-zfs-target.sh](lab/create-ubuntu-zfs-target.sh): local encrypted ZFS target disk creator
 - [lab/run-qemu-multigpu-zfs.sh](lab/run-qemu-multigpu-zfs.sh): current QEMU + OVMF + swtpm harness
+- [lab/test-tpm-lib.sh](lab/test-tpm-lib.sh): tests of the measured-state logic, no TPM needed
 - [hooks/load_key_zfs_clevis_hook.sh](hooks/load_key_zfs_clevis_hook.sh): current `clevis` load-key hook
 
 ## Quick start
