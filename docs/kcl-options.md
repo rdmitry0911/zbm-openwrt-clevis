@@ -187,9 +187,12 @@ This is the default unattended reseal path used by
 - Meaning: start a system from LUKS2 (LVM on LUKS, LUKS on LVM, or plain LUKS)
   and take this root filesystem
 
-Without `owrt.auto_root` and `owrt.auto_bootfs` the disks decide: a ZFS pool is
-started as before, otherwise the first system found on an unlocked LUKS volume.
-Set it when the machine has both ZFS and LUKS, or several systems on LUKS.
+Several subvolumes with a system on one btrfs: add `,subvol=NAME`, for example
+`UUID=...,subvol=@`. A snapshot is started automatically only if it is named here.
+
+Without `owrt.auto_root` and `owrt.auto_bootfs` the disks decide, see
+[Several systems](architecture.md#several-systems). In the manual start the named
+system comes first, the others stay available.
 
 ### `owrt.auto_bootfs`
 

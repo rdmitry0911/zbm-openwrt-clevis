@@ -289,8 +289,19 @@ mount_zfs() {
 # prints: nothing
 # returns: 0 if a separate /boot dataset was mounted, 1 otherwise
 
+# arg1: ZFS filesystem of a boot environment
+# prints: its separate /boot: <BE>/boot or .../<name of the BE>. Only under the
+# encryption root of the BE: a kernel from outside is not its kernel, and must not
+# hide the right one either
+
+be_boot_dataset() {
+  zfs list -H -o name,mountpoint,encryptionroot 2>/dev/null | awk -F'\t' -v fs="${1}" -v leaf="/${1##*/}" \
+    -v root="$( zfs get -H -o value encryptionroot "${1}" )" '
+    $2 == "/boot" && $3 == root && ($1 == fs "/boot" || substr($1, length($1) - length(leaf) + 1) == leaf) { print $1; exit }'
+}
+
 mount_be_boot() {
-  local mnt fs leaf bootfs ret
+  local mnt fs bootfs ret
 
   mnt="${1}"
   fs="${2}"
@@ -302,15 +313,12 @@ mount_be_boot() {
 
   [ -d "${mnt}/boot" ] || mkdir -p "${mnt}/boot"
 
-  # only under the encryption root of the BE: a kernel from outside is not its
-  # kernel, and must not hide the right one either
-  leaf="${fs##*/}"
-  bootfs="$(
-    zfs list -H -o name,mountpoint,encryptionroot 2>/dev/null | awk -F'\t' -v fs="${fs}" -v leaf="/${leaf}" \
-      -v root="$(zfs get -H -o value encryptionroot "${fs}")" '
-      $2 == "/boot" && $3 == root && ($1 == fs "/boot" || substr($1, length($1) - length(leaf) + 1) == leaf) { print $1; exit }
-    '
-  )"
+  bootfs="$( be_boot_dataset "${fs%@*}" )"
+  if [ -n "${bootfs}" ] && is_snapshot "${fs}"; then
+    # the /boot of that moment, or none
+    zfs list "${bootfs}@${fs#*@}" >/dev/null 2>&1 || return 1
+    bootfs="${bootfs}@${fs#*@}"
+  fi
 
   if [ -z "${bootfs}" ] || [ "${bootfs}" = "${fs}" ]; then
     zdebug "no separate /boot dataset found for ${fs}"
@@ -2241,23 +2249,166 @@ import_be_cmdline() {
   NO_CACHE=1 load_key "${fs}" >/dev/null 2>&1
 }
 
+# prints: datasets that hold a system, by name; readable while locked
+
+list_systems() {
+  zfs list -H -o name,mountpoint,org.zfsbootmenu:active -t filesystem 2>/dev/null \
+    | awk -F'\t' '($2 == "/" && $3 != "off") || ($2 == "legacy" && $3 == "on") { print $1 }'
+}
+
+# a system on a LUKS volume was chosen at a trusted start
+luks_default() {
+  local d
+  for d in $( blkid -c /dev/null -t TYPE=crypto_LUKS -o device | grep -v '^/dev/zd' ); do
+    cryptsetup luksDump --dump-json-metadata "${d}" 2>/dev/null \
+      | jq -e --arg t "${ZBM_CLEVIS_TAG:-}" 'any(.tokens[]; .type == "zbm-state" and .tag == $t and (.root // "") != "")' >/dev/null && return 0
+  done
+  return 1
+}
+
+have_luks() { blkid -c /dev/null -t TYPE=crypto_LUKS -o device | grep -qv '^/dev/zd'; }
+
+# Which system to unlock, for when neither the options nor the pool say it.
+# arg1: "ask" to list them in any case
+# Sets BOOTFS. returns: 1 for the shell, 3 to look on LUKS volumes, 4 undecided
+
+choose_system() {
+  local -a systems items
+  local fs
+
+  mapfile -t systems < <( list_systems )
+  if [ "${1}" != ask ]; then
+    if [ "${#systems[@]}" -eq 0 ]; then
+      have_luks && return 3
+      return 4
+    elif [ "${#systems[@]}" -eq 1 ]; then
+      BOOTFS="${systems[0]}"
+      return 0
+    fi
+    if [ "${ZBM_AUTO_BOOT:-0}" = 1 ]; then
+      if luks_default; then return 3; else return 4; fi
+    fi
+  fi
+  for fs in "${systems[@]}"; do
+    case "$( zfs get -H -o value keystatus "${fs}" )" in
+      unavailable) items+=( "${fs}  (locked)" ) ;;
+      available) items+=( "${fs}" ) ;;
+      *) items+=( "${fs}  (not encrypted)" ) ;;
+    esac
+  done
+  if have_luks; then items+=( "a system on LUKS" ); fi
+  local title="Boot which system"
+  [ "${1}" = ask ] || title="${title} (also from now on)"
+  UI_EXTRA="" ui_pick "${title}" "${items[@]}" || return 1
+  [ "${UI_CHOICE}" -lt "${#systems[@]}" ] || return 3
+  BOOTFS="${systems[UI_CHOICE]}"
+}
+
+# arg1: snapshot of a boot environment
+# Clones it with everything below it that has the same snapshot, and its separate
+# /boot, next to the original. The original stays as it is.
+# Sets CLONED_BE. returns: 0 on success
+
+clone_be() {
+  local snap fs tag target src dst boot prop value canmount n
+  local -a opts
+
+  snap="${1}"
+  fs="${snap%@*}"
+  tag="${snap#*@}"
+  target="${fs}_${tag}"
+  n=1
+  while zfs list "${target}" >/dev/null 2>&1; do n=$(( n + 1 )); target="${fs}_${tag}_${n}"; done
+  boot="$( be_boot_dataset "${fs}" )"
+
+  set_rw_pool "${fs%%/*}" >/dev/null 2>&1 || return 1
+  NO_CACHE=1 load_key "${fs}" >/dev/null 2>&1 || return 1
+
+  while read -r src; do
+    [ -n "${src}" ] || continue
+    src="${src%@*}"
+    case "${src}" in
+      "${fs}" | "${fs}"/*) dst="${target}${src#"${fs}"}" ;;
+      *) dst="${src%/*}/${target##*/}" ;;
+    esac
+    opts=()
+    canmount=""
+    while IFS=$'\t' read -r prop value; do
+      case "${prop}" in
+        canmount) canmount="${value}" ;;
+        "" | keylocation | latchset.clevis:*) ;;
+        *) opts+=( -o "${prop}=${value}" ) ;;
+      esac
+    done <<<"$( zfs get -H -o property,value -s local,received all "${src}" )"
+    # never mounted by itself, whatever the original says
+    if [ "${src}" = "${fs}" ] || [ "${src}" = "${boot}" ]; then canmount=noauto; fi
+    [ -z "${canmount}" ] || opts+=( -o "canmount=${canmount}" )
+    if ! zfs clone "${opts[@]}" "${src}@${tag}" "${dst}" 2>&1; then
+      zerror "cannot clone ${src}@${tag}"
+      zfs destroy -r "${target}" >/dev/null 2>&1
+      return 1
+    fi
+  done <<<"$( zfs list -H -o name -t snapshot -r "${fs}" | grep "@${tag}\$"
+    case "${boot}" in "" | "${fs}"/*) ;; *) zfs list -H -o name "${boot}@${tag}" 2>/dev/null ;; esac )"
+  CLONED_BE="${target}"
+}
+
 # arg1: unlocked encryption root
-# One list of every system and kernel under it; sets CHOSEN_KERNEL
-# returns: 1 for the shell
+# One list of every system and kernel under it, the preferred one first, and one of
+# their snapshots; sets CHOSEN_KERNEL
+# returns: 1 for the shell, 5 for another system (offered with UI_OTHER)
 
 choose_be_kernel() {
-  local fs line
-  local -a records items
+  local fs line root def snaps note
+  local -a systems records items snapshots shown
 
-  while IFS=$'\t' read -r fs line; do
-    [ "${line}" = "/" ] && [ "$( be_has_encroot "${fs}" )" = "${1}" ] || continue
+  root="${1}"
+  while read -r fs; do
+    [ -n "${fs}" ] && [ "$( be_has_encroot "${fs}" )" = "${root}" ] || continue
     find_be_kernels "${fs}" >/dev/null 2>&1 || continue
+    systems+=( "${fs}" )
+    def="$( select_kernel "${fs}" )"
     while read -r line; do
       records+=( "${line}" )
-      line="${line#* /boot/}"
-      items+=( "${fs##*/}   ${line%% *}" )
-    done <<<"$( awk '{ l[NR] = $0 } END { for (i = NR; i; i--) print l[i] }' "$( be_location "${fs}" )/kernels" )"
-  done <<<"$( zfs list -H -o name,mountpoint -t filesystem )"
-  ui_pick "Boot" "${items[@]}" || return 1
-  CHOSEN_KERNEL="${records[UI_CHOICE]}"
+      line="${line#* /boot/}"; line="${line%% *}"
+      items+=( "${fs#"${root}"/}  ${line#vmlinu[xz]-}" )
+    done <<<"$( echo "${def}"; tac "$( be_location "${fs}" )/kernels" | grep -vxF "${def}" )"
+  done <<<"$( echo "${BOOTFS}"; list_systems | grep -vxF "${BOOTFS}" )"
+
+  while read -r line; do
+    for fs in "${systems[@]}"; do
+      [ "${line%@*}" != "${fs}" ] || snapshots+=( "${line}" )
+    done
+  done <<<"$( zfs list -H -o name -t snapshot -S creation -r "${root}" 2>/dev/null )"
+
+  note=""
+  snaps=""
+  for line in "${snapshots[@]}"; do
+    shown+=( "${line#"${root}"/}  $( date -d "@$( zfs get -Hp -o value creation "${line}" )" '+%Y-%m-%d %H:%M' )" )
+  done
+  while :; do
+    if [ -z "${snaps}" ]; then
+      UI_EXTRA="$( [ "${#snapshots[@]}" -eq 0 ] || echo "z snapshots;" )${UI_OTHER:+a another system}" \
+        ui_pick "Boot" "${items[@]}" || return 1
+      case "${UI_CHOICE}" in
+        a) return 5 ;;
+        z) snaps=1; continue ;;
+      esac
+      CHOSEN_KERNEL="${records[UI_CHOICE]}"
+      return 0
+    fi
+    UI_EXTRA="b back" ui_pick "${note:-Boot a copy of a snapshot (the original stays)}" "${shown[@]}" || return 1
+    note=""
+    [ "${UI_CHOICE}" != b ] || { snaps=""; continue; }
+    line="${snapshots[UI_CHOICE]}"
+    if ! find_be_kernels "${line}" >/dev/null 2>&1; then
+      note="${line##*/} has no kernel (a separate /boot needs the same snapshot)"
+    elif ! clone_be "${line}" >/dev/null || ! find_be_kernels "${CLONED_BE}" >/dev/null 2>&1; then
+      note="${line##*/} could not be copied"
+    else
+      BOOTFS="${CLONED_BE}"
+      CHOSEN_KERNEL="$( select_kernel "${CLONED_BE}" )"
+      return 0
+    fi
+  done
 }

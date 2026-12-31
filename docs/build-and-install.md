@@ -169,8 +169,9 @@ update-initramfs -u -k all
   `install_items+=" /etc/cryptsetup-keys.d/root.key /etc/crypttab "` in
   `/etc/dracut.conf.d/luks-key.conf`, then `dracut -f --regenerate-all`.
 
-- `owrt.auto_root=/dev/VG/LV` (or `UUID=...`) in the options, if the machine has
-  ZFS too or several systems. Otherwise nothing: the system is found.
+- `owrt.auto_root=/dev/VG/LV` (or `UUID=...`) in the options only to fix the choice
+  or to start LUKS on a machine whose ZFS pool has `bootfs`. Otherwise nothing: the
+  system is found, and of several the one chosen at the first start is remembered.
 
 The first start asks for the passphrase and stores the seal in the LUKS header.
 

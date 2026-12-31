@@ -141,6 +141,10 @@ of it may decide what runs:
 - The LUKS2 header is not authenticated. The sealed key carries a hash of the
   segments and digests and is refused for any other header. A volume without a
   real cipher is refused.
+- Which of several systems starts (`bootfs`, the LUKS2 token) is not
+  authenticated either. Whoever writes to the disk can select another system, but
+  only among the encrypted ones, and on btrfs not a read-only subvolume or one with
+  `snapshot` in its path. If an old system must not start, delete it or name the right one in the options.
 - For LUKS, root and `/boot` must lie on volumes unlocked in this boot, all the
   way down the device stack. An unencrypted `/boot` is not started.
 - The saved state (what the last trusted start looked like) is not

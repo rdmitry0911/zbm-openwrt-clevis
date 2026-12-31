@@ -60,6 +60,37 @@ esac
 
 unset ZFSBOOTMENU_CONSOLE
 
+# Not named by the options or the pool: the only system, or the operator's choice
+picked=""
+remember=""
+if [ -z "${BOOTFS}" ] && [ "${menu_timeout:-0}" -ge 0 ]; then
+  if [ -n "${ZBM_AUTO_BOOTFS:-}" ] && [ "${auto_boot}" = "1" ]; then
+    ( source /lib/zbm-notify.sh; zbm_refused "${ZBM_AUTO_BOOTFS}" "There is no such system on the disks." )
+    exit 1
+  fi
+  [ -z "${ZBM_AUTO_BOOTFS:-}" ] || ui_print "\n $( ui_warn "No ${ZBM_AUTO_BOOTFS} on the disks." )"
+  choose_system
+  case "$?" in
+    0) picked=1; remember=1 ;;
+    3) exit 3 ;;
+    4)
+      if [ -n "$( list_systems )" ]; then line="Several systems: log in and choose, or set owrt.auto_bootfs."
+      else line="No system in the ZFS pools."; fi
+      if [ "${auto_boot}" = "1" ]; then ( source /lib/zbm-notify.sh; zbm_refused "the system" "${line}" )
+      else ui_print "\n $( ui_warn "${line}" )"; fi
+      exit 1
+      ;;
+    *) exit 1 ;;
+  esac
+  export BOOTFS
+  echo "${BOOTFS}" > "${BASE}/bootfs"
+fi
+
+# is there anything else to unlock? then the unlock screen offers it
+if [ "${auto_boot}" != "1" ] && { have_luks || [ "$( list_systems | while read -r fs; do be_has_encroot "${fs}"; done | sort -u | wc -l )" -gt 1 ]; }; then
+  export UI_OTHER=1
+fi
+
 # If BOOTFS is not empty display the fast boot menu
 # shellcheck disable=SC2154
 if [ "${menu_timeout:-0}" -ge 0 ] && [ -n "${BOOTFS}" ]; then
@@ -74,21 +105,44 @@ if [ "${menu_timeout:-0}" -ge 0 ] && [ -n "${BOOTFS}" ]; then
     if [ ! -e "${BASE}/active" ] ; then
       # Clear screen before a possible password prompt
       tput clear
-      if ! NO_CACHE=1 load_key "${BOOTFS}"; then
-        if [ "${auto_boot}" = "1" ]; then
-          zdebug "auto boot failed to load key for ${BOOTFS}"
-          exit 1
+      rm -f /run/zbm-want-other /run/zbm-asked
+      while :; do
+        other=""
+        if ! NO_CACHE=1 load_key "${BOOTFS}"; then
+          if [ "${auto_boot}" = "1" ]; then
+            zdebug "auto boot failed to load key for ${BOOTFS}"
+            exit 1
+          fi
+          # "another system" on the unlock screen
+          [ -e /run/zbm-want-other ] || exit 1
+          other=1
+        elif [ "${auto_boot}" != "1" ]; then
+          import_be_cmdline "${BOOTFS}"
+          # the TPM opened it and nothing was asked: do not take away the choice
+          if [ -e /run/zbm-want-menu ] || { [ ! -e /run/zbm-asked ] && [ -z "${picked}" ]; }; then
+            rm -f /run/zbm-want-menu
+            choose_be_kernel "$( be_has_encroot "${BOOTFS}" )"
+            case "$?" in
+              0) kexec_kernel "${CHOSEN_KERNEL}"; exit 1 ;;
+              5) other=1 ;;
+              *) exit 1 ;;
+            esac
+          fi
         fi
-        exit 1
-      fi
-      if [ "${auto_boot}" != "1" ]; then
-        import_be_cmdline "${BOOTFS}"
-        if [ -e /run/zbm-want-menu ]; then
-          rm -f /run/zbm-want-menu
-          choose_be_kernel "$( be_has_encroot "${BOOTFS}" )" || exit 1
-          kexec_kernel "${CHOSEN_KERNEL}"
-          exit 1
-        fi
+        [ -n "${other}" ] || break
+        rm -f /run/zbm-want-other
+        choose_system ask
+        ret=$?
+        [ "${ret}" -eq 0 ] || exit "${ret}"
+        picked=1
+        export BOOTFS
+        echo "${BOOTFS}" > "${BASE}/bootfs"
+      done
+      # there was no default: the choice becomes it, if the state is trusted
+      if [ -n "${remember}" ] && [ -e /run/zbm-trusted ] && [ -z "${ZBM_AUTO_BOOTFS:-}" ]; then
+        set_default_env "${BOOTFS}" >/dev/null 2>&1
+        set_ro_pool "${BOOTFS%%/*}" >/dev/null 2>&1
+        NO_CACHE=1 load_key "${BOOTFS}" >/dev/null 2>&1
       fi
       if find_be_kernels "${BOOTFS}" && [ ! -e "${BASE}/active" ]; then
         # Automatically select a kernel and boot it

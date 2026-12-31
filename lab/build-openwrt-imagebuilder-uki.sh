@@ -851,6 +851,7 @@ imagebuilder_packages() {
       bash \
       bind-dig \
       blkid \
+      btrfs-progs \
       conntrack \
       cryptsetup \
       ethtool \
@@ -863,6 +864,7 @@ imagebuilder_packages() {
       jq \
       kmod-dm \
       kmod-fs-btrfs \
+      kmod-fs-f2fs \
       kmod-fs-xfs \
       libatomic \
       libtirpc \
@@ -1027,6 +1029,8 @@ validate_rootfs() {
     "/usr/sbin/cryptsetup" \
     "/sbin/dmsetup" \
     "/sbin/lvm" \
+    "/usr/bin/btrfs" \
+    "/usr/bin/tac" \
     "/etc/profile.d/zbm-autostart.sh" \
     "/usr/bin/zbm-kcl-apply" \
     "/usr/bin/zbm-auto-boot" \

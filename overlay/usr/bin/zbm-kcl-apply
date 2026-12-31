@@ -76,12 +76,13 @@ unblock_wireless_rfkill() {
 # copied into /lib/firmware, then the Wi-Fi drivers that probed without it are
 # reloaded so their radio appears.
 machine_firmware_from_esp() {
-  local mnt=/tmp/zbm-esp-fw dev found="" i m r fw
+  local mnt=/tmp/zbm-esp-fw dev found="" seen="" i m r fw
 
   mkdir -p "${mnt}"
   for i in 1 2 3 4 5 6 7 8 9 10; do
     for dev in /dev/nvme*n*p* /dev/sd*[0-9] /dev/vd*[0-9] /dev/mmcblk*p*; do
       [ -b "${dev}" ] || continue
+      seen=1
       mount -t vfat -o ro "${dev}" "${mnt}" 2>/dev/null || continue
       if [ -d "${mnt}/EFI/osxpve/firmware" ] && cp -a "${mnt}/EFI/osxpve/firmware/." /lib/firmware/; then
         found="${dev}"
@@ -90,7 +91,7 @@ machine_firmware_from_esp() {
       [ -n "${found}" ] && break 2
     done
     # disks are there and none has the folder: nothing to wait for
-    ls /dev/nvme*n*p* /dev/sd*[0-9] /dev/vd*[0-9] /dev/mmcblk*p* >/dev/null 2>&1 && break
+    [ -z "${seen}" ] || break
     sleep 1
   done
   [ -n "${found}" ] || return 0

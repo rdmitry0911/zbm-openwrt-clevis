@@ -66,22 +66,40 @@ system_kind() {
   done
   echo none
 }
-case "$(system_kind)" in
-  block) rc=0; /libexec/zbm-block-boot || rc=$?; exit "${rc}" ;;
-  none)
-    # shellcheck disable=SC1091
-    source /lib/zbm-ui.sh; source /lib/zbm-notify.sh
-    if [ "${mode}" = auto ]; then zbm_refused "${ZBM_AUTO_BOOTFS:-the system}" "No ZFS pool or LUKS volume found on the disks."
-    else ui_print " $(ui_warn "No ZFS pool or LUKS volume found on the disks.")"; fi
-    exit 1 ;;
-esac
-if [ -n "${ZBM_AUTO_BOOTFS:-}" ]; then
-  export zbm_prefer_bootfs="${ZBM_AUTO_BOOTFS}"
-  export zbm_prefer_pool="${ZBM_AUTO_BOOTFS%%/*}"
-fi
+start_block() {
+  UI_OTHER=""
+  [ "${mode}" = auto ] || [ -z "$(blkid -c /dev/null -t TYPE=zfs_member -o device)" ] || UI_OTHER=1
+  # the default is a system in a pool: do not promise another one
+  ZBM_ZFS_DEFAULT="${ZBM_AUTO_BOOTFS:-$(zpool list -H -o bootfs 2>/dev/null | grep -v '^-$' | head -n 1)}" \
+    UI_OTHER="${UI_OTHER}" /libexec/zbm-block-boot
+}
 
-: > /run/zbm-progress/zbm-start.enter-init
-printf '<6>%s\n' '[zbm-start] entering zfsbootmenu-init' >/dev/kmsg 2>/dev/null || true
-/libexec/zfsbootmenu-init
+start_zfs() {
+  if [ -n "${ZBM_AUTO_BOOTFS:-}" ]; then
+    export zbm_prefer_bootfs="${ZBM_AUTO_BOOTFS}"
+    export zbm_prefer_pool="${ZBM_AUTO_BOOTFS%%/*}"
+  fi
+  : > /run/zbm-progress/zbm-start.enter-init
+  printf '<6>%s\n' '[zbm-start] entering zfsbootmenu-init' >/dev/kmsg 2>/dev/null || true
+  /libexec/zfsbootmenu-init
+}
+
+rm -f /run/zbm-trusted
+kind="$(system_kind)"
+if [ "${kind}" = none ]; then
+  # shellcheck disable=SC1091
+  source /lib/zbm-ui.sh; source /lib/zbm-notify.sh
+  if [ "${mode}" = auto ]; then zbm_refused "${ZBM_AUTO_BOOTFS:-the system}" "No ZFS pool or LUKS volume found on the disks."
+  else ui_print " $(ui_warn "No ZFS pool or LUKS volume found on the disks.")"; fi
+  exit 1
+fi
+# 3: not here - no system in the pools, or the operator wants the other kind
+while :; do
+  rc=0
+  "start_${kind}" || rc=$?
+  [ "${rc}" -eq 3 ] || break
+  if [ "${kind}" = zfs ]; then kind=block; else kind=zfs; fi
+done
+[ "${rc}" -eq 0 ] || exit "${rc}"
 : > /run/zbm-progress/zbm-start.returned
 printf '<6>%s\n' '[zbm-start] zfsbootmenu-init returned' >/dev/kmsg 2>/dev/null || true

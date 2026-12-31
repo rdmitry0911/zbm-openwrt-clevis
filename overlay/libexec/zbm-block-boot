@@ -28,7 +28,9 @@ auto=""
 [ "${ZBM_MODE:-manual}" = auto ] && auto=1
 
 meta() { cryptsetup luksDump --dump-json-metadata "$1"; }
-lvm_up() { lvm vgchange -ay --sysinit >&2; lvm vgmknodes >&2; }
+# not the disks of virtual machines (zvols): their volume groups are theirs
+LVM_CONF='devices { global_filter = [ "r|^/dev/zd|", "r|^/dev/zvol/|" ] }'
+lvm_up() { lvm vgchange --config "${LVM_CONF}" -ay --sysinit >&2; lvm vgmknodes --config "${LVM_CONF}" >&2; }
 
 fail() {
   if [ -n "${auto}" ]; then zbm_refused "${ZBM_AUTO_ROOT:-the encrypted disk}" "$@"
@@ -44,6 +46,7 @@ mapper_name() { printf 'luks-%s' "$(cryptsetup luksUUID "$1")"; }
 locked_devices() {
   local d
   for d in $(blkid -c /dev/null -t TYPE=crypto_LUKS -o device); do
+    case "${d}" in /dev/zd*) continue ;; esac
     [ -e "/dev/mapper/$(mapper_name "${d}")" ] || printf '%s\n' "${d}"
   done
 }
@@ -79,6 +82,22 @@ seal_state() {
     '[.tokens[] | select(.type == "zbm-state" and .tag == $t)][0].state // empty' | jose b64 dec -i- -O-
 }
 
+# The system that was chosen here, for a volume that holds several. Not
+# authenticated, and need not be: it only selects among systems on opened volumes.
+seal_root() {
+  meta "$1" | jq -r --arg t "${ZBM_CLEVIS_TAG:-}" \
+    '[.tokens[] | select(.type == "zbm-state" and .tag == $t)][0].root // empty'
+}
+
+set_seal_root() { # DEV ROOTID
+  local id
+  id="$(meta "$1" | jq -r --arg t "${ZBM_CLEVIS_TAG:-}" \
+    '[.tokens | to_entries[] | select(.value.type == "zbm-state" and .value.tag == $t)][0].key // empty')"
+  [ -n "${id}" ] || return 0
+  meta "$1" | jq -c --arg i "${id}" --arg r "$2" '.tokens[$i] + {root: $r}' \
+    | cryptsetup token import --token-id "${id}" --token-replace --json-file - "$1"
+}
+
 unseal_device() {
   local dev="$1" slot rc=1
   for slot in $(seal_slots "${dev}"); do
@@ -98,7 +117,7 @@ remove_tokens() { # DEV KEYSLOT
   done
 }
 
-# trust_device DEV PASSFILE: a new slot with a sealed random key, then the old
+# trust_device DEV PASSFILE ROOTID: a new slot with a sealed random key, then the old
 # seal of this entry goes. Seals and slots of others stay.
 trust_device() {
   local dev="$1" pass="$2" old slot before rc=1
@@ -113,8 +132,8 @@ trust_device() {
     if zbm_seal <"${W}/new" | jose jwe fmt -i- -o "${W}/jwe" && [ -s "${W}/jwe" ] &&
       jq -c --arg s "${slot}" '{type: "clevis", keyslots: [$s], jwe: .}' "${W}/jwe" \
         | cryptsetup token import --json-file - "${dev}" &&
-      zbm_state_now | jose b64 enc -I- | jq -Rc --arg s "${slot}" --arg t "${ZBM_CLEVIS_TAG:-}" \
-        '{type: "zbm-state", keyslots: [$s], tag: $t, state: .}' | cryptsetup token import --json-file - "${dev}"; then
+      zbm_state_now | jose b64 enc -I- | jq -Rc --arg s "${slot}" --arg t "${ZBM_CLEVIS_TAG:-}" --arg r "$3" \
+        '{type: "zbm-state", keyslots: [$s], tag: $t, root: $r, state: .}' | cryptsetup token import --json-file - "${dev}"; then
       rc=0
       for slot in ${old}; do
         remove_tokens "${dev}" "${slot}"
@@ -132,11 +151,13 @@ trust_device() {
 
 # opens every locked device the passphrase fits
 try_pass() {
-  local d rc=1
-  printf '%s' "$1" >"${W}/pass"
+  local d f rc=1
+  f="$(mktemp "${W}/pass.XXXXXX")"
+  printf '%s' "$1" >"${f}"
   for d in $(locked_devices); do
-    open_device "${d}" "${W}/pass" && { printf '%s\n' "${d}" >>"${W}/by-pass"; rc=0; }
+    open_device "${d}" "${f}" && { printf '%s %s\n' "${d}" "${f}" >>"${W}/by-pass"; rc=0; }
   done
+  [ "${rc}" = 0 ] || zbm_wipe "${f}"
   return "${rc}"
 }
 
@@ -161,10 +182,13 @@ matches() {
     UUID=*) [ "$(blkid -c /dev/null -s UUID -o value "/dev/$2")" = "${1#UUID=}" ] ;;
     LABEL=*) [ "$(blkid -c /dev/null -s LABEL -o value "/dev/$2")" = "${1#LABEL=}" ] ;;
     # by name: without udev /dev/mapper holds nodes of its own, not links
-    /dev/*) [ "$(dmsetup info -c --noheadings -o name "$1")" = "$(cat "/sys/class/block/$2/dm/name")" ] ;;
+    /dev/*) [ "$(dmsetup info -c --noheadings -o name "$1")" = "$(dm_name "$2")" ] ;;
     *) return 1 ;;
   esac
 }
+
+dm_name() { cat "/sys/class/block/$1/dm/name"; }
+dm_all() { local d; for d in /sys/class/block/dm-*; do [ -e "${d}/dm/name" ] && printf '%s %s\n' "$(cat "${d}/dm/name")" "${d##*/}"; done | sort | cut -d' ' -f2; }
 
 # read-only without journal replay: the system may be hibernated
 mount_ro() {
@@ -174,54 +198,162 @@ mount_ro() {
     ext2) ;;
     ext[34]) opts=ro,noload ;;
     xfs) opts=ro,norecovery,nouuid ;;
-    btrfs | f2fs) ;;
+    btrfs) opts=ro,subvolid=5,rescue=nologreplay; btrfs device scan >&2 ;;
+    f2fs) opts=ro,norecovery ;;
     *) return 1 ;;
   esac
   mkdir -p "$2"
   mount -t "${type}" -o "${opts}" "$1" "$2"
 }
 
-list_kernels() { # ROOTDIR BOOTDIR DEV: "version|kernel|initramfs|root|dev", newest first
-  local k v i
-  for k in $(ls "$2" | grep -E '^(vmlinuz|vmlinux|Image)(-|$)' | sort -rV); do
-    v="${k#*-}"
-    for i in "initrd.img-${v}" "initramfs-${v}.img" "initrd-${v}" "initrd-${v}.img" "initrd.img"; do
-      [ -f "$2/${i}" ] && { printf '%s|%s|%s|%s|%s\n' "${v}" "$2/${k}" "$2/${i}" "$1" "$3"; break; }
-    done
-  done | awk -F'|' '/rescue/ { r = r $0 "\n"; next } { print } END { printf "%s", r }'
-}
-
-find_systems() {
-  local d dev mnt root spec b n=0
-  : >"${W}/kernels"
-  plain_boot=""
-  for d in /sys/class/block/dm-*; do
-    dev="${d##*/}"
-    [ -e "/dev/${dev}" ] && protected "${dev}" || continue
-    [ -z "${ZBM_AUTO_ROOT:-}" ] || matches "${ZBM_AUTO_ROOT}" "${dev}" || continue
-    n=$((n + 1)); mnt="${W}/mnt/${n}"
-    mount_ro "/dev/${dev}" "${mnt}" || continue
-    for root in "${mnt}" "${mnt}/@" "${mnt}/root"; do   # btrfs: Ubuntu, Fedora
-      [ -d "${root}/etc" ] && [ -d "${root}/boot" ] || continue
-      if ls "${root}/boot/" | grep -qE '^(vmlinuz|Image)'; then
-        list_kernels "${root}" "${root}/boot" "${dev}" >>"${W}/kernels"
-      elif spec="$(awk '$1 !~ /^#/ && $2 == "/boot" { print $1; exit }' "${root}/etc/fstab")" && [ -n "${spec}" ]; then
-        plain_boot=1
-        for b in /sys/class/block/dm-*; do
-          b="${b##*/}"
-          matches "${spec}" "${b}" && protected "${b}" && mount_ro "/dev/${b}" "${mnt}.boot" || continue
-          plain_boot=""
-          list_kernels "${root}" "${mnt}.boot" "${dev}" >>"${W}/kernels"
-        done
-      fi
-      break
-    done
+btrfs_members() { # DEV: dm-N of all devices of a mounted btrfs
+  local p
+  for p in "/sys/fs/btrfs/$(blkid -c /dev/null -s UUID -o value "/dev/$1")/devices/"*; do
+    [ -e "${p}" ] && printf '%s\n' "${p##*/}"
   done
-  [ -s "${W}/kernels" ]
 }
 
-target_cmdline() { # ROOTDIR DEV
-  local args="" uuid
+# mnt_of DEV -> MNT: mounted once; every member of a btrfs must be protected
+mnt_of() {
+  local m
+  MNT="${W}/mnt/$1"
+  ! awk -v m="${MNT}" '$2 == m { f = 1 } END { exit !f }' /proc/mounts || return 0
+  if ! mount_ro "/dev/$1" "${MNT}"; then
+    [ "$(blkid -c /dev/null -s TYPE -o value "/dev/$1")" != btrfs ] || REASONS+=("btrfs on $(where "$1") cannot be read; a part of it may still be locked.")
+    return 1
+  fi
+  for m in $(btrfs_members "$1"); do
+    protected "${m}" || { REASONS+=("btrfs on $(where "$1") is not encrypted as a whole."); umount "${MNT}"; return 1; }
+  done
+}
+
+# where a root can be: "SUBVOLUME|SNAPSHOT?|READ-ONLY?", the filesystem's top level first
+subvolumes() { # MNT DEV
+  local def ro path
+  printf '|\n'
+  [ "$(blkid -c /dev/null -s TYPE -o value "/dev/$2")" = btrfs ] || return 0
+  if ! command -v btrfs >/dev/null; then printf '@|\nroot|\n'; return 0; fi   # Ubuntu, Fedora
+  def="$(btrfs subvolume get-default "$1" | sed -n 's/.* path //p')"
+  ro="$(btrfs subvolume list -r "$1" | sed 's/.* path //')"
+  btrfs subvolume list "$1" | sed 's/^.* path //' | while IFS= read -r path; do
+    case "${path}" in *'|'*) continue ;; esac
+    if [ "${path}" = "${def}" ]; then printf '%s|\n' "${path}"
+    elif grep -qxF -- "${path}" <<<"${ro}"; then printf '%s|1|1\n' "${path}"
+    else case "${path}" in *snapshot*) printf '%s|1\n' "${path}" ;; *) printf '%s|\n' "${path}" ;; esac; fi
+  done
+}
+
+is_system() { [ -e "$1/etc/os-release" ] || [ -e "$1/usr/lib/os-release" ] || [ -e "$1/etc/fstab" ]; }
+
+# boot_of ROOTDIR DEV NAME -> BDIR BDEV: /boot as the system's own fstab has it.
+# What cannot be used goes to REASONS.
+boot_of() {
+  local spec opts b
+  BDIR="$1/boot"; BDEV="$2"
+  read -r spec opts < <(awk '$1 !~ /^#/ && $2 == "/boot" { gsub(/"/, "", $1); print $1, $4; exit }' "$1/etc/fstab")
+  [ -n "${spec}" ] || return 0
+  for b in $(dm_all); do
+    matches "${spec}" "${b}" && protected "${b}" && mnt_of "${b}" || continue
+    BDIR="${MNT}"; BDEV="${b}"
+    case ",${opts}," in *,subvol=*) opts=",${opts},"; opts="${opts#*,subvol=}"; opts="${opts%%,*}"; BDIR="${MNT}/${opts#/}" ;; esac
+    return 0
+  done
+  case "${spec}" in
+    /dev/*) b="$([ ! -b "${spec}" ] || echo "${spec}")" ;;
+    *) b="$(blkid -c /dev/null -t "${spec}" -o device)" ;;
+  esac
+  if [ -n "${b}" ]; then REASONS+=("/boot of $3 is not encrypted, so its kernel cannot be trusted.")
+  else REASONS+=("/boot of $3 was not found; it may be on a volume that is still locked."); fi
+  return 1
+}
+
+# a /boot can serve several systems: a kernel belongs to the root with its modules
+owns_kernel() { # ROOTDIR VERSION
+  local d
+  for d in "$1/lib/modules" "$1/usr/lib/modules"; do
+    [ ! -d "${d}/$2" ] || return 0
+    ! grep -qsxF -- "$2" "${d}"/*/pkgbase || return 0   # Arch: vmlinuz-linux
+  done
+  return 1
+}
+
+# "VERSION|KERNEL|INITRAMFS" for a root, newest first, rescue images last
+list_kernels() { # ROOTDIR BOOTDIR
+  local k v i all="" own="" line
+  for k in $(ls "$2" | grep -E '^(vmlinu[xz]|linu[xz]|kernel|Image)(-|$)' | sort -rV); do
+    # vmlinuz -> vmlinuz-6.8.0 is listed under its own name
+    [ -L "$2/${k}" ] && [ -e "$2/$(basename "$(readlink "$2/${k}")")" ] && continue
+    [ -f "$2/${k}" ] || continue
+    v="${k#*-}"; line=""
+    for i in "initrd.img-${v}" "initramfs-${v}.img" "initramfs-${v}" "initrd-${v}" "initrd-${v}.img" \
+      $([ "${v}" != "${k}" ] || echo initrd.img initramfs.img initrd); do
+      [ -f "$2/${i}" ] && { line="${v}|$2/${k}|$2/${i}"; break; }
+    done
+    [ -n "${line}" ] || continue
+    all="${all}${line}"$'\n'
+    ! owns_kernel "$1" "${v}" || own="${own}${line}"$'\n'
+  done
+  printf '%s' "${own:-${all}}" | awk -F'|' '/rescue/ { r = r $0 "\n"; next } { print } END { printf "%s", r }'
+}
+
+system_name() { # ROOTDIR
+  local n
+  n="$(cat "$1/etc/os-release" "$1/usr/lib/os-release" 2>/dev/null | sed -n 's/^PRETTY_NAME=//p' | head -n 1 | tr -d "\"'|")"
+  printf '%s' "${n:-Linux}"
+}
+
+where() { # DEV: vg/lv, or the partition of a LUKS volume
+  local n
+  n="$(dm_name "$1")"
+  case "${n}" in
+    luks-*) ls "/sys/class/block/$1/slaves" | while read -r n; do [ -e "/sys/class/block/${n}/dm" ] && dm_name "${n}" || echo "${n}"; done | head -n 1 ;;
+    *) printf '%s' "${n}" ;;
+  esac
+}
+
+# With owrt.auto_root: 1 unless that system is there; its ID goes to W/wanted.
+# W/kernels: "ID|ITEM|KERNEL|INITRAMFS|ROOTDIR|DEV|SUBVOLUME|BOOTDEV|SNAPSHOT?|VERSION"
+find_systems() {
+  local dev mnt root sub snap ro name seen="" fsid id
+  local want="${ZBM_AUTO_ROOT:-}" wantsub=""
+  case "${want}" in *,subvol=*) wantsub="${want##*,subvol=}"; wantsub="${wantsub#/}"; want="${want%,subvol=*}" ;; esac
+  : >"${W}/kernels"
+  : >"${W}/wanted"
+  REASONS=()
+  for dev in $(dm_all); do
+    [ -e "/dev/${dev}" ] && protected "${dev}" || continue
+    mnt_of "${dev}" || continue
+    mnt="${MNT}"
+    # a btrfs on several volumes is one filesystem
+    if [ -n "$(btrfs_members "${dev}")" ]; then
+      fsid="$(blkid -c /dev/null -s UUID -o value "/dev/${dev}")"
+      case " ${seen} " in *" ${fsid} "*) continue ;; esac
+      seen="${seen} ${fsid}"
+    fi
+    while IFS='|' read -r sub snap ro; do
+      root="${mnt}${sub:+/${sub}}"
+      is_system "${root}" || continue
+      name="$(system_name "${root}")  $(where "${dev}")${sub:+ ${sub}}${ro:+ (read-only)}"
+      boot_of "${root}" "${dev}" "${name}" || continue
+      id="$(dm_name "${dev}")${sub:+:${sub}}"
+      if [ -n "${want}" ] && matches "${want}" "${dev}" && [ "${wantsub:-${sub}}" = "${sub}" ]; then
+        # a snapshot only if it is named
+        [ -z "${snap}" ] || [ -n "${wantsub}" ] && { snap=""; printf '%s\n' "${id}" >>"${W}/wanted"; }
+      fi
+      list_kernels "${root}" "${BDIR}" | awk -F'|' -v OFS='|' -v id="${id}" -v n="${name}" \
+        -v root="${root}" -v dev="${dev}" -v sub_="${sub}" -v b="${BDEV}" -v s="${snap}" \
+        '{ print id, n "  " $1, $2, $3, root, dev, sub_, b, s, $1 }' >>"${W}/kernels"
+    done < <(subvolumes "${mnt}" "${dev}")
+  done
+  if [ -n "${want}" ]; then
+    awk -F'|' 'FILENAME == ARGV[1] { w[$0]; next } $9 == "" && ($1 in w) { f = 1 } END { exit !f }' "${W}/wanted" "${W}/kernels"
+  else
+    awk -F'|' '$9 == "" { f = 1 } END { exit !f }' "${W}/kernels"
+  fi
+}
+
+target_cmdline() { # ROOTDIR DEV SUBVOLUME SNAPSHOT?
+  local args="" a out="" flags="" dev
   if [ -n "${ZBM_TARGET_KCL_OVERRIDE:-}" ]; then
     args="${ZBM_TARGET_KCL_OVERRIDE}"
   elif [ -r "$1/etc/kernel/cmdline" ]; then
@@ -229,33 +361,72 @@ target_cmdline() { # ROOTDIR DEV
   elif [ -r "$1/etc/default/grub" ]; then
     args="$(sed -n "s/^GRUB_CMDLINE_LINUX\(_DEFAULT\)\{0,1\}=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}[[:space:]]*$/\2/p" "$1/etc/default/grub" | tr '\n' ' ')"
   fi
-  uuid="$(blkid -c /dev/null -s UUID -o value "/dev/$2")"
   case " ${args} " in
-    *" root="*) ;;
-    *)
-      args="root=UUID=${uuid} ro ${args}"
-      case "$1" in */@) args="${args} rootflags=subvol=@" ;; "${W}"/mnt/[0-9]*/root) args="${args} rootflags=subvol=root" ;; esac
-      ;;
+    # a snapshot carries the options of its origin, also where its root was
+    *" root="*) [ -n "$4" ] || out="${args}" ;;
   esac
-  args="${args}${ZBM_TARGET_CONSOLE_ROTATE:+ fbcon=rotate:${ZBM_TARGET_CONSOLE_ROTATE}}${ZBM_TARGET_CONSOLE_FONT:+ fbcon=font:${ZBM_TARGET_CONSOLE_FONT}}"
-  printf '%s' "${args}${ZBM_TARGET_FBCON_MAP:+ fbcon=map:${ZBM_TARGET_FBCON_MAP}}${ZBM_TARGET_KCL_APPEND:+ ${ZBM_TARGET_KCL_APPEND}}"
+  if [ -z "${out}" ]; then
+    # an LVM snapshot has the UUID of its origin: volumes go by name
+    case "$(dm_name "$2")" in
+      luks-*) dev="UUID=$(blkid -c /dev/null -s UUID -o value "/dev/$2")" ;;
+      *) dev="/dev/mapper/$(dm_name "$2")" ;;
+    esac
+    for a in $(zbm_split_options <<<"${args}" | tr ' ' '\001'); do
+      a="$(printf '%s' "${a}" | tr '\001' ' ')"
+      case "${a}" in
+        root=* | ro | rw) ;;
+        rootflags=*) flags="$(printf '%s' "${a#rootflags=}" | tr ',' '\n' | grep -vE '^subvol(id)?=' | tr '\n' ',')" ;;
+        *) out="${out} ${a}" ;;
+      esac
+    done
+    [ -z "$3" ] || flags="${flags}subvol=$3"
+    out="root=${dev} ro${flags:+ rootflags=${flags%,}}${out}"
+  fi
+  out="${out}${ZBM_TARGET_CONSOLE_ROTATE:+ fbcon=rotate:${ZBM_TARGET_CONSOLE_ROTATE}}${ZBM_TARGET_CONSOLE_FONT:+ fbcon=font:${ZBM_TARGET_CONSOLE_FONT}}"
+  printf '%s' "${out}${ZBM_TARGET_FBCON_MAP:+ fbcon=map:${ZBM_TARGET_FBCON_MAP}}${ZBM_TARGET_KCL_APPEND:+ ${ZBM_TARGET_KCL_APPEND}}"
+}
+
+# mappings opened here that DEV lies on
+crypt_below() {
+  local n s
+  n="$(dm_name "$1")" || return 0
+  if grep -qxF "${n}" "${W}/opened"; then printf '%s\n' "${n}"; return 0; fi
+  for s in "/sys/class/block/$1/slaves/"*; do [ ! -e "${s}" ] || crypt_below "${s##*/}"; done
+}
+
+crypt_used() { # DEV...: the same for whole filesystems
+  local d m
+  for d in "$@"; do for m in "${d}" $(btrfs_members "${d}"); do crypt_below "${m}"; done; done | sort -u
+}
+
+# Seal what the chosen system needs, nothing else: data volumes may open with the
+# same passphrase.
+trust_system() { # ROOTID ROOTDEV BOOTDEV
+  local used d f
+  used="$(crypt_used "$2" "$3")"
+  while read -r d f; do
+    grep -qxF "$(mapper_name "${d}")" <<<"${used}" || continue
+    trust_device "${d}" "${f}" "$1" ||
+      { ui_print " $(ui_warn "The seal could not be stored on ${d}: the next start will ask again.")"; sleep 3; }
+  done <"${W}/by-pass"
 }
 
 # closing also wipes the volume keys from the kernel's memory
 close_all() {
   local m pass
-  zbm_wipe "${W}/pass" "${W}/key" "${W}/new"
+  zbm_wipe "${W}"/pass.* "${W}/key" "${W}/new"
   for m in $(awk -v w="${W}/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r); do umount "${m}"; done
   for pass in 1 2; do
-    lvm vgchange -an >&2
+    lvm vgchange --config "${LVM_CONF}" -an >&2
     for m in $(cat "${W}/opened" 2>/dev/null); do [ ! -e "/dev/mapper/${m}" ] || cryptsetup close "${m}"; done
   done
 }
 
 start() { # one line of W/kernels
-  local v kernel initrd root dev args video="" h
-  IFS='|' read -r v kernel initrd root dev <<<"$1"
-  args="$(target_cmdline "${root}" "${dev}")"
+  local id v kernel initrd root dev sub bdev snap args video="" h
+  IFS='|' read -r id _ kernel initrd root dev sub bdev snap v <<<"$1"
+  args="$(target_cmdline "${root}" "${dev}" "${sub}" "${snap}")"
+  [ -z "${auto}" ] && [ "${action}" = trust ] && trust_system "${default:-${id}}" "${dev}" "${bdev}"
   [ "$(uname -m)" != x86_64 ] || video=--reuse-video-type
   [ -n "${auto}" ] || ui_print "\n Starting ${v}"
   log_hook notice "starting ${kernel#"${W}"/} with: ${args}"
@@ -272,6 +443,7 @@ start() { # one line of W/kernels
 
 # --- main ---
 
+lines=()
 : >"${W}/opened"
 : >"${W}/by-pass"
 rm -f "${W}/header-changed"
@@ -308,35 +480,105 @@ else
   fi
 fi
 
-action=trust
-while ! find_systems; do
-  left="$(locked_devices)"
-  if [ -s "${W}/opened" ] && [ -n "${plain_boot}" ]; then
-    fail "/boot of this system is not encrypted, so its kernel cannot be trusted." "Move /boot into the encrypted volume."
+# more WHY...: ask for a passphrase and look again
+more() {
+  local m
+  # shellcheck disable=SC2046
+  if ! ui_unlock "$(echo $(locked_devices | sed 's#.*/##' | sort))" "${can_trust}" try_pass "$@"; then
+    close_all
+    [ "${UI_ACTION}" != other ] || exit 3
+    exit 1
   fi
-  [ -n "${left}" ] || fail "No system to start on the unlocked volume." \
-    "${ZBM_AUTO_ROOT:+Looked for owrt.auto_root=${ZBM_AUTO_ROOT}}"
-  [ -z "${auto}" ] || fail "${lines[@]:-The unlocked volume holds no system, others stay locked.}"
-  # shellcheck disable=SC2086
-  ui_unlock "$(echo ${left})" "${can_trust}" try_pass "${lines[@]}" || { close_all; exit 1; }
   action="${UI_ACTION}"
-  if [ "${action}" = trust ]; then
-    while read -r d; do
-      trust_device "${d}" "${W}/pass" || { ui_print " $(ui_warn "The seal could not be stored on ${d}: the next start will ask again.")"; sleep 3; }
-    done <"${W}/by-pass"
-  fi
-  : >"${W}/by-pass"
-  zbm_wipe "${W}/pass"
-  # shown only if the next look finds nothing either
-  lines=("No system${ZBM_AUTO_ROOT:+ ${ZBM_AUTO_ROOT}} on what is unlocked; it may be on this volume.")
   lvm_up
   # mounts of the last look
   for m in $(awk -v w="${W}/mnt/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r); do umount "${m}"; done
+}
+
+action=""   # nothing asked: the TPM opened everything
+while ! find_systems; do
+  [ "${#REASONS[@]}" -eq 0 ] || lines=("${REASONS[@]}")
+  if [ -z "$(locked_devices)" ]; then
+    [ "${#REASONS[@]}" -gt 0 ] || lines=("No system to start on the unlocked volumes.")
+    fail "${lines[@]}" "${ZBM_AUTO_ROOT:+Looked for owrt.auto_root=${ZBM_AUTO_ROOT}}"
+  fi
+  [ "${#lines[@]}" -gt 0 ] || lines=("No system${ZBM_AUTO_ROOT:+ ${ZBM_AUTO_ROOT}} on the volumes unlocked so far.")
+  [ -z "${auto}" ] || fail "${lines[@]}"
+  more "${lines[@]}"
+  lines=()
 done
 
-if [ "${action}" = menu ]; then
-  mapfile -t items < <(awk -F'|' '{ print $1 }' "${W}/kernels")
-  ui_pick "Boot" "${items[@]}" || { close_all; exit 1; }
-  start "$(sed -n "$((UI_CHOICE + 1))p" "${W}/kernels")"
+opened_devices() { local m; while read -r m; do cryptsetup status "${m}" | awk '$1 == "device:" { print $2 }'; done <"${W}/opened"; }
+
+# the system of owrt.auto_root, else the one chosen at the last trusted start
+remembered() {
+  local d
+  default=""
+  if [ "$(wc -l <"${W}/wanted")" -eq 1 ]; then default="$(cat "${W}/wanted")"; return 0; fi
+  for d in $(opened_devices); do
+    default="$(seal_root "${d}")"
+    [ -z "${default}" ] || return 0
+  done
+}
+
+# pick SNAPSHOTS(""|1) ONE_PER_SYSTEM(""|1) TITLE -> CHOSEN or UI_CHOICE
+pick() {
+  local m
+  local -a recs items
+  mapfile -t recs < <(awk -F'|' -v s="$1" -v one="$2" -v d="${default}" '
+    $9 == s && !(one && seen[$1]++) { if ($1 == d) a[++n] = $0; else b[++m] = $0 }
+    END { for (i = 1; i <= n; i++) print a[i]; for (i = 1; i <= m; i++) print b[i] }' "${W}/kernels")
+  mapfile -t items < <([ "${#recs[@]}" -eq 0 ] || printf '%s\n' "${recs[@]}" | awk -F'|' '{ print $2 }')
+  UI_EXTRA=""
+  if [ -n "$1" ]; then UI_EXTRA="b back"
+  else
+    [ -n "$2" ] || ! grep -qE '^([^|]*\|){8}1\|' "${W}/kernels" || UI_EXTRA="z snapshots;"
+    [ -z "$(locked_devices)" ] || UI_EXTRA="${UI_EXTRA}u unlock more;"
+    [ -z "${UI_OTHER:-}" ] || UI_EXTRA="${UI_EXTRA}a ZFS;"
+  fi
+  # why a system is not in the list
+  UI_NOTE="$(for m in "${REASONS[@]}"; do printf ' %s\n' "$(ui_clean "${m}")"; done)"
+  ui_pick "$3" "${items[@]}" || { close_all; exit 1; }
+  case "${UI_CHOICE}" in
+    [0-9]*) CHOSEN="${recs[UI_CHOICE]}" ;;
+    a) close_all; exit 3 ;;
+    u) more; find_systems; remembered ;;
+  esac
+}
+
+remembered
+# without a menu owrt.auto_root narrows the choice
+if [ -n "${auto}" ] && [ -n "${ZBM_AUTO_ROOT:-}" ]; then
+  awk -F'|' 'FILENAME == ARGV[1] { w[$0]; next } $1 in w' "${W}/wanted" "${W}/kernels" >"${W}/k" && mv "${W}/k" "${W}/kernels"
 fi
-start "$(head -n 1 "${W}/kernels")"
+count="$(awk -F'|' '$9 == "" && !s[$1]++' "${W}/kernels" | wc -l)"
+CHOSEN=""
+
+if [ -n "${auto}" ]; then
+  if [ "${count}" -gt 1 ]; then
+    CHOSEN="$(awk -F'|' -v d="${default}" '$9 == "" && $1 == d { print; exit }' "${W}/kernels")"
+    [ -n "${CHOSEN}" ] || fail "${count} systems here and none chosen: log in and choose," "or set owrt.auto_root${ZBM_AUTO_ROOT:+=${ZBM_AUTO_ROOT},subvol=...}."
+  fi
+elif [ "${action}" != menu ] && [ "${count}" -gt 1 ] && [ "$(wc -l <"${W}/wanted")" -ne 1 ]; then
+  while [ -z "${CHOSEN}" ] && [ "${action}" != menu ]; do
+    if [ -n "${default}${ZBM_ZFS_DEFAULT:-}" ] || [ "${action}" = once ] || [ "${can_trust}" != 1 ]; then pick "" 1 "Boot which system"
+    else pick "" 1 "Boot which system (also from now on)"; fi
+  done
+  if [ -n "${CHOSEN}" ] && [ "${action}" != once ] && [ "${can_trust}" = 1 ]; then
+    # another one than usual: for this time, or for good
+    if [ -z "${default}" ] || [ "${default}" = "${CHOSEN%%|*}" ] || { [ -z "${ZBM_ZFS_DEFAULT:-}" ] && ! ui_yes "only this time" "from now on"; }; then default="${CHOSEN%%|*}"; fi
+    # Every open volume notes it: they are read in no particular order.
+    # The ones opened by passphrase get it with the new seal.
+    for d in $(opened_devices); do set_seal_root "${d}" "${default}"; done
+  fi
+fi
+# by hand, but nothing was asked so far: do not take away the choice
+[ -n "${auto}" ] || [ -n "${action}" ] || [ -n "${CHOSEN}" ] || action=menu
+view=""
+while [ "${action}" = menu ] && [ -z "${CHOSEN}" ]; do
+  pick "${view}" "" "Boot once${view:+ a snapshot}"
+  case "${UI_CHOICE}" in z) view=1 ;; b) view="" ;; u) [ "${action}" = menu ] || action=menu ;; esac
+done
+[ -n "${CHOSEN}" ] || CHOSEN="$(awk -F'|' -v d="${default}" '$9 == "" && $1 == d { print; exit }' "${W}/kernels")"
+[ -n "${CHOSEN}" ] || CHOSEN="$(awk -F'|' '$9 == "" { print; exit }' "${W}/kernels")"
+start "${CHOSEN}"

@@ -841,8 +841,12 @@ load_key_clevis()
   fi
 
   if is_manual_phase; then
-    ui_unlock "${unlock_dataset}" "${can_trust}" check_pass "${lines[@]}" || return 2
+    if ! ui_unlock "${unlock_dataset}" "${can_trust}" check_pass "${lines[@]}"; then
+      [ "${UI_ACTION}" != other ] || : >/run/zbm-want-other
+      return 2
+    fi
     pass="${UI_PASS}"
+    : >/run/zbm-asked
     [ "${UI_ACTION}" = menu ] && : >/run/zbm-want-menu
     [ "${UI_ACTION}" = trust ] || can_trust=0
   else
@@ -854,6 +858,7 @@ load_key_clevis()
     fi
   fi
 
+  if [ "${can_trust}" = 1 ]; then : >/run/zbm-trusted; else rm -f /run/zbm-trusted; fi
   if [ "${can_trust}" = 1 ] && ! trust "${unlock_dataset}" "${store}" "${pass}"; then
     log_hook warn "seal for ${unlock_dataset} not stored (${store})"
     ! is_manual_phase || { ui_print " $(ui_warn "The seal could not be stored (${store}): the next start will ask again.")"; sleep 3; }

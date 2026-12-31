@@ -42,36 +42,54 @@ ui_yes() {
 }
 
 # numbered choice, one key: ui_pick TITLE ITEM... -> UI_CHOICE (index), 1 = shell
+# UI_NOTE: lines below the list
+# UI_EXTRA="z snapshots;u unlock more": further keys; UI_CHOICE is then that letter
 ui_pick() {
-  local title="$1" i=0 item keys="" k
+  local title="$1" first=0 i n keys k x
+  local -a extra
+  IFS=';' read -ra extra <<<"${UI_EXTRA:-}"
   shift
-  ui_clear
-  ui_print " $(ui_bold "${title}")\n"
-  for item in "$@"; do
-    i=$((i + 1))
-    [ "${i}" -le 9 ] || break
-    keys="${keys}${i}"
-    ui_print "  $(ui_bold "${i}")  $(ui_clean "${item}" 76)"
+  n=$#
+  while :; do
+    ui_clear
+    ui_print " $(ui_bold "${title}")\n"
+    keys=""
+    for ((i = 1; i <= 9 && first + i <= n; i++)); do
+      keys="${keys}${i}"
+      ui_print "  $(ui_bold "${i}")  $(ui_clean "${@:first + i:1}" 74 | sed 's/\\/\\\\/g')"
+    done
+    [ -z "${UI_NOTE:-}" ] || ui_print "\n${UI_NOTE//\\/}"
+    k="\n"
+    [ "${n}" -eq 0 ] || k="${k} $(ui_bold Enter) 1  "
+    if [ $((n - first)) -gt 9 ]; then k="${k} $(ui_bold n) $((n - first - 9)) more  "; keys="${keys}n"
+    elif [ "${first}" -gt 0 ]; then k="${k} $(ui_bold n) first page  "; keys="${keys}n"; fi
+    for x in "${extra[@]}"; do k="${k} $(ui_bold "${x%% *}") ${x#* }  "; keys="${keys}${x%% *}"; done
+    ui_print "${k} $(ui_bold s) shell"
+    k="$(ui_key "${keys}s")"
+    case "${k}" in
+      s) return 1 ;;
+      n) first=$((first + 9)); [ "${first}" -lt "${n}" ] || first=0 ;;
+      [1-9]) UI_CHOICE=$((first + k - 1)); return 0 ;;
+      *) UI_CHOICE="${k}"; return 0 ;;
+    esac
   done
-  ui_print "\n $(ui_bold Enter) 1   $(ui_bold s) shell"
-  k="$(ui_key "${keys}s")"
-  [ "${k}" != s ] || return 1
-  UI_CHOICE=$((k - 1))
 }
 
 # The unlock screen: ui_unlock NAME CAN_TRUST CHECK_FUNCTION [LINE...]
 # CHECK_FUNCTION gets the passphrase and tells whether it opens NAME.
 # Sets UI_PASS and UI_ACTION: trust (unlock, remember this boot), once, menu.
-# Returns 1 for the shell.
+# Returns 1 for the shell. With UI_OTHER set "a" is offered, too: UI_ACTION=other
+# and 1, no passphrase asked.
 ui_unlock() {
   local name="$1" can_trust="$2" check="$3" line prompt action
   shift 3
   UI_PASS=""
+  UI_ACTION=""
   action=once
   [ "${can_trust}" = 1 ] && action=trust
 
   ui_clear
-  ui_print " $(ui_bold "${name}") is locked\n"
+  ui_print " $(ui_bold "${name}"): locked\n"
   for line in "$@"; do printf ' %s\n' "$(ui_clean "${line}")" >"${UI_TTY}"; done
   [ "$#" -eq 0 ] || ui_print ""
   while :; do
@@ -84,11 +102,12 @@ ui_unlock() {
     IFS= _ui_read -rs UI_PASS || return 1
     ui_print ""
     if [ -z "${UI_PASS}" ]; then
-      ui_print "\n $([ "${can_trust}" != 1 ] || printf '%s trust and boot   ' "$(ui_bold t)")$(ui_bold o) boot once   $(ui_bold m) boot menu   $(ui_bold s) shell   $(ui_bold r) reboot"
-      case "$(ui_key "$([ "${can_trust}" != 1 ] || printf t)omsr")" in
+      ui_print "\n $([ "${can_trust}" != 1 ] || printf '%s trust and boot   ' "$(ui_bold t)")$(ui_bold o) boot once   $(ui_bold m) boot menu   $([ -z "${UI_OTHER:-}" ] || printf '%s another system   ' "$(ui_bold a)")$(ui_bold s) shell   $(ui_bold r) reboot"
+      case "$(ui_key "$([ "${can_trust}" != 1 ] || printf t)om${UI_OTHER:+a}sr")" in
         t) action=trust ;;
         o) action=once ;;
         m) action=menu ;;
+        a) UI_ACTION=other; return 1 ;;
         r) sync; reboot -f; return 1 ;;
         *) return 1 ;;
       esac

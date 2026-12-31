@@ -181,7 +181,7 @@ The automatic instance is launched from `rc.local`. Normal OpenWrt service start
   to decide: what is locked and what changed since the last trusted start
 
 ```text
- rpool/ROOT is locked
+ rpool/ROOT: locked
 
  Changed since the last trusted start:
    boot options: +owrt.wifi_psk
@@ -200,15 +200,53 @@ The hook distinguishes auto vs manual mode by `/run/zbm-autoboot.done`: before
 it exists, prompts are forbidden. `/run/zbm-autoboot.failed` marks a refused
 start and opens the unlock screen after the login.
 
+## Several systems
+
+Volumes may share one disk or be spread over several, and one volume may hold
+several systems (boot environments, logical volumes, btrfs subvolumes, a common
+`/boot`). Which one starts:
+
+| | automatic start | manual start |
+| --- | --- | --- |
+| named in the options (`owrt.auto_bootfs`, `owrt.auto_root`) | that one | that one, `m` or `a` for others |
+| ZFS pool with `bootfs` | that one | that one, `m` or `a` for others |
+| one system | that one | that one |
+| several, nothing chosen yet | refused, says so | a list; the choice at a trusted start is remembered |
+
+The choice is remembered in `bootfs` of the pool, or in the LUKS2 token of the
+seal. A pool with `bootfs` goes before LUKS. If several pools have `bootfs`, the
+first pool by name wins: set `owrt.auto_bootfs`.
+
+In the lists: `1`-`9` and `Enter` start, `n` turns the page, `z` shows
+snapshots, `u` unlocks further LUKS volumes, `a` goes to another pool or to
+LUKS. A system that cannot be started is named below the list with the reason
+(`/boot` not encrypted, or on a volume that is still locked).
+
+- **Kernels of a shared `/boot`** are offered only with the root that has their
+  modules.
+- **Data volumes** are never sealed, even if the passphrase fits: only the
+  volumes under the chosen root and its `/boot` are.
+- **ZFS snapshots** are started as a clone `<BE>_<snapshot>`, with the child
+  datasets and the separate `/boot` of the same snapshot. The original and the
+  default stay. A separate `/boot` without that snapshot means no kernel.
+- **btrfs snapshots** are started as they are, with `rootflags=subvol=`.
+  Read-only ones are marked: not every system comes up on them.
+- **LVM snapshots** cannot be started: OpenWrt has no `dm-snapshot`. A group
+  that contains snapshots or thin pools is no obstacle for its normal volumes.
+- **btrfs on several devices** starts only if all of them are unlocked LUKS
+  volumes.
+
 ## Systems on LUKS and LVM
 
 `zbm-start` hands over to `/libexec/zbm-block-boot` when `owrt.auto_root` is set,
-or when the disks hold LUKS and no ZFS pool.
+when the disks hold LUKS and no ZFS pool, or when no pool holds a chosen system
+and one on LUKS was chosen.
 
 1. activate LVM, open every LUKS2 volume whose seal the TPM opens, activate LVM
    again (this covers LUKS on LVM, LVM on LUKS, and both)
 2. look for a system on what was opened: `/etc`, `/boot` or the `/boot` of its
-   `/etc/fstab`; ext4, xfs, btrfs (also the `@` and `root` subvolumes)
+   `/etc/fstab`; ext4, xfs, f2fs, btrfs with all its
+   subvolumes
 3. command line from `/etc/kernel/cmdline`, else `/etc/default/grub`
 4. `kexec`; mappings closed and the seal closed before it
 
