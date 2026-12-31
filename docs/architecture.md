@@ -187,13 +187,24 @@ The automatic instance is launched from `rc.local`. Normal OpenWrt service start
    boot options: +owrt.wifi_psk
  Continue only if these changes are yours.
 
- Passphrase to boot and trust this state (empty: other options):
+ Passphrase to boot and trust this state (Enter: other options):
 ```
 
 The passphrase and `Enter` start the system and seal the key for this state, so
-the next start is automatic. An empty `Enter` shows the other choices, one key
-each: `t` trust, `o` boot once without trusting, `m` choose the system and
-kernel, `s` shell, `r` reboot. The complete `ZFSBootMenu` is still there:
+the next start is automatic. An empty `Enter` or an arrow key opens the other
+choices:
+
+```text
+ > t  Boot and trust this state
+   o  Boot once, without trusting this state
+   m  Choose the system and kernel
+   s  Shell
+   r  Reboot
+```
+
+Every list works the same way: arrows (also `Home`, `End`, `PgUp`, `PgDn`) and
+`Enter`, `Left` or `Esc` to go back. The digit or letter in front of a row
+chooses it at once; it also works on terminals that do not send arrow keys. The complete `ZFSBootMenu` is still there:
 `zfsbootmenu` in the shell.
 
 The hook distinguishes auto vs manual mode by `/run/zbm-autoboot.done`: before
@@ -208,8 +219,8 @@ several systems (boot environments, logical volumes, btrfs subvolumes, a common
 
 | | automatic start | manual start |
 | --- | --- | --- |
-| named in the options (`owrt.auto_bootfs`, `owrt.auto_root`) | that one | that one, `m` or `a` for others |
-| ZFS pool with `bootfs` | that one | that one, `m` or `a` for others |
+| named in the options (`owrt.auto_bootfs`, `owrt.auto_root`) | that one | that one, others in the list |
+| ZFS pool with `bootfs` | that one | that one, others in the list |
 | one system | that one | that one |
 | several, nothing chosen yet | refused, says so | a list; the choice at a trusted start is remembered |
 
@@ -217,9 +228,8 @@ The choice is remembered in `bootfs` of the pool, or in the LUKS2 token of the
 seal. A pool with `bootfs` goes before LUKS. If several pools have `bootfs`, the
 first pool by name wins: set `owrt.auto_bootfs`.
 
-In the lists: `1`-`9` and `Enter` start, `n` turns the page, `z` shows
-snapshots, `u` unlocks further LUKS volumes, `a` goes to another pool or to
-LUKS. A system that cannot be started is named below the list with the reason
+Below the systems the list has rows for snapshots, for unlocking further LUKS
+volumes, and for another pool or LUKS. A system that cannot be started is named there with the reason
 (`/boot` not encrypted, or on a volume that is still locked).
 
 - **Kernels of a shared `/boot`** are offered only with the root that has their

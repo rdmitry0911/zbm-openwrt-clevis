@@ -15,8 +15,8 @@ Log in (ssh or console). The unlock screen opens by itself, says what changed
 since the last trusted start, and takes the passphrase:
 
 - passphrase, `Enter`: start the system and trust this state from now on
-- empty `Enter`: other choices, one key each (`t` trust, `o` boot once,
-  `m` boot menu, `s` shell, `r` reboot)
+- empty `Enter` or an arrow key: a list of the other choices (boot once, choose
+  the system and kernel, shell, reboot)
 
 Enter the passphrase only if the listed changes are yours. If the screen says
 that nothing changed but the seal does not open, find out why first.

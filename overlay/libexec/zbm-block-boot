@@ -530,11 +530,11 @@ pick() {
     END { for (i = 1; i <= n; i++) print a[i]; for (i = 1; i <= m; i++) print b[i] }' "${W}/kernels")
   mapfile -t items < <([ "${#recs[@]}" -eq 0 ] || printf '%s\n' "${recs[@]}" | awk -F'|' '{ print $2 }')
   UI_EXTRA=""
-  if [ -n "$1" ]; then UI_EXTRA="b back"
+  if [ -n "$1" ]; then UI_EXTRA="b Back"
   else
-    [ -n "$2" ] || ! grep -qE '^([^|]*\|){8}1\|' "${W}/kernels" || UI_EXTRA="z snapshots;"
-    [ -z "$(locked_devices)" ] || UI_EXTRA="${UI_EXTRA}u unlock more;"
-    [ -z "${UI_OTHER:-}" ] || UI_EXTRA="${UI_EXTRA}a ZFS;"
+    [ -n "$2" ] || ! grep -qE '^([^|]*\|){8}1\|' "${W}/kernels" || UI_EXTRA="z Snapshots;"
+    [ -z "$(locked_devices)" ] || UI_EXTRA="${UI_EXTRA}u Unlock more volumes;"
+    [ -z "${UI_OTHER:-}" ] || UI_EXTRA="${UI_EXTRA}a Systems on ZFS;"
   fi
   # why a system is not in the list
   UI_NOTE="$(for m in "${REASONS[@]}"; do printf ' %s\n' "$(ui_clean "${m}")"; done)"
@@ -566,7 +566,7 @@ elif [ "${action}" != menu ] && [ "${count}" -gt 1 ] && [ "$(wc -l <"${W}/wanted
   done
   if [ -n "${CHOSEN}" ] && [ "${action}" != once ] && [ "${can_trust}" = 1 ]; then
     # another one than usual: for this time, or for good
-    if [ -z "${default}" ] || [ "${default}" = "${CHOSEN%%|*}" ] || { [ -z "${ZBM_ZFS_DEFAULT:-}" ] && ! ui_yes "only this time" "from now on"; }; then default="${CHOSEN%%|*}"; fi
+    if [ -z "${default}" ] || [ "${default}" = "${CHOSEN%%|*}" ] || { [ -z "${ZBM_ZFS_DEFAULT:-}" ] && ! ui_yes "Only this time" "From now on"; }; then default="${CHOSEN%%|*}"; fi
     # Every open volume notes it: they are read in no particular order.
     # The ones opened by passphrase get it with the new seal.
     for d in $(opened_devices); do set_seal_root "${d}" "${default}"; done

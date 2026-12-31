@@ -431,8 +431,9 @@ kexec_kernel() {
     elif [ -z "${encroot}" ]; then
       ui_clear
       ui_print " $( ui_warn "${fs} is not encrypted" ): anyone with the disk could have changed it."
-      ui_print "\n $( ui_bold n ) do not start   $( ui_bold y ) start anyway"
-      [ "$( ui_key ny )" = y ] || return 1
+      ui_print ""
+      UI_NOTE="" _ui_list "" "n Do not start" "y Start anyway"
+      [ "${UI_ROW}" = y ] || return 1
     fi
   fi
 
@@ -2235,7 +2236,7 @@ import_be_cmdline() {
   ui_clear
   ui_print " $( ui_bold "Kernel options of ${fs}" ) are in a ZFS property, which anyone with the disk can change:\n"
   printf '   %s\n' "$( ui_clean "${prop}" )" >"${UI_TTY}"
-  ui_yes "move them into the encrypted system (/etc/kernel/cmdline)" "start without them" || return 0
+  ui_yes "Move them into the encrypted system (/etc/kernel/cmdline)" "Start without them" || return 0
   if set_rw_pool "${pool}" >/dev/null 2>&1 && NO_CACHE=1 load_key "${fs}" >/dev/null 2>&1 \
     && allow_rw=1 mount_zfs "${fs}" >/dev/null; then
     mkdir -p "$( be_location "${fs}" )/mnt/etc/kernel"
@@ -2296,7 +2297,7 @@ choose_system() {
       *) items+=( "${fs}  (not encrypted)" ) ;;
     esac
   done
-  if have_luks; then items+=( "a system on LUKS" ); fi
+  if have_luks; then items+=( "Systems on LUKS" ); fi
   local title="Boot which system"
   [ "${1}" = ask ] || title="${title} (also from now on)"
   UI_EXTRA="" ui_pick "${title}" "${items[@]}" || return 1
@@ -2388,7 +2389,7 @@ choose_be_kernel() {
   done
   while :; do
     if [ -z "${snaps}" ]; then
-      UI_EXTRA="$( [ "${#snapshots[@]}" -eq 0 ] || echo "z snapshots;" )${UI_OTHER:+a another system}" \
+      UI_EXTRA="$( [ "${#snapshots[@]}" -eq 0 ] || echo "z Snapshots;" )${UI_OTHER:+a Another pool or LUKS}" \
         ui_pick "Boot" "${items[@]}" || return 1
       case "${UI_CHOICE}" in
         a) return 5 ;;
@@ -2397,7 +2398,7 @@ choose_be_kernel() {
       CHOSEN_KERNEL="${records[UI_CHOICE]}"
       return 0
     fi
-    UI_EXTRA="b back" ui_pick "${note:-Boot a copy of a snapshot (the original stays)}" "${shown[@]}" || return 1
+    UI_EXTRA="b Back" ui_pick "${note:-Boot a copy of a snapshot (the original stays)}" "${shown[@]}" || return 1
     note=""
     [ "${UI_CHOICE}" != b ] || { snaps=""; continue; }
     line="${snapshots[UI_CHOICE]}"

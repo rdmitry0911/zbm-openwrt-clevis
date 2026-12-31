@@ -2,7 +2,8 @@
 # Operator dialogue of zbm-openwrt-clevis, shared by the ZFS and the LUKS path.
 #
 # One screen per decision: what happened, what differs, one prompt. The usual
-# answer is the passphrase (or Enter); everything else is behind an empty Enter.
+# answer is the passphrase (or Enter); everything else is in a list behind an empty
+# Enter. Lists: arrows and Enter.
 # Dialogue goes to the terminal, results to variables or the exit status, so the
 # functions are safe inside hooks whose stdout is captured.
 
@@ -24,55 +25,103 @@ _ui_read() {
   if [ "${UI_TTY}" = /dev/tty ]; then read "$@" </dev/tty; else read "$@"; fi
 }
 
-# one key out of $1 (lower case); Enter gives the first one. Prints the key.
+# One key press by name: up, down, left, right, home, end, pgup, pgdn, esc, enter,
+# eof, or the character itself in lower case.
 ui_key() {
-  local keys="$1" k
-  while :; do
-    IFS= _ui_read -rsn1 k || { printf '%s' s; return 0; }
-    k="${k,,}"
-    [ -n "${k}" ] || k="${keys:0:1}"
-    case "${keys}" in *"${k}"*) printf '%s' "${k}"; return 0 ;; esac
+  local k seq=""
+  IFS= _ui_read -rsn1 k || { printf eof; return 0; }
+  case "${k}" in
+    "") printf enter; return 0 ;;
+    $'\033') ;;
+    *) printf '%s' "${k,,}"; return 0 ;;
+  esac
+  # an arrow is ESC [ A or ESC O A; a lone ESC has nothing behind it
+  while IFS= _ui_read -rsn1 -t 0.3 k; do
+    seq="${seq}${k}"
+    case "${seq}" in "[" | O) ;; *[A-Za-z~]) break ;; esac
   done
+  case "${seq}" in
+    ?A) printf up ;; ?B) printf down ;; ?C) printf right ;; ?D) printf left ;;
+    ?H | "[1~" | "[7~") printf home ;; ?F | "[4~" | "[8~") printf end ;;
+    "[5~") printf pgup ;; "[6~") printf pgdn ;;
+    "") printf esc ;; *) printf other ;;
+  esac
 }
 
-# yes/no with Enter = yes
-ui_yes() {
-  ui_print "\n $(ui_bold Enter) $1   $(ui_bold n) ${2:-no}"
-  [ "$(ui_key yn)" = y ]
-}
-
-# numbered choice, one key: ui_pick TITLE ITEM... -> UI_CHOICE (index), 1 = shell
-# UI_NOTE: lines below the list
-# UI_EXTRA="z snapshots;u unlock more": further keys; UI_CHOICE is then that letter
-ui_pick() {
-  local title="$1" first=0 i n keys k x
-  local -a extra
-  IFS=';' read -ra extra <<<"${UI_EXTRA:-}"
+# List with a cursor. Arrows and Enter are enough; the character in front of a row
+# chooses it at once. Rows are "KEY LABEL"; numbered ones scroll, the others stay.
+# _ui_list HEADER ROW... -> UI_ROW (the KEY, or the number of a numbered row)
+# HEADER empty: drawn in place below the text that is there (short rows only).
+_ui_list() {
+  local header="$1" cur=0 top=0 height=12 drawn=0 n num=0 i k key row out
+  local -a rows
   shift
-  n=$#
+  rows=("$@"); n=$#
+  for row in "${rows[@]}"; do case "${row%% *}" in [0-9]*) num=$((num + 1)) ;; esac; done
   while :; do
-    ui_clear
-    ui_print " $(ui_bold "${title}")\n"
-    keys=""
-    for ((i = 1; i <= 9 && first + i <= n; i++)); do
-      keys="${keys}${i}"
-      ui_print "  $(ui_bold "${i}")  $(ui_clean "${@:first + i:1}" 74 | sed 's/\\/\\\\/g')"
+    if [ "${cur}" -lt "${num}" ]; then
+      [ "${cur}" -ge "${top}" ] || top="${cur}"
+      [ "${cur}" -lt $((top + height)) ] || top=$((cur - height + 1))
+    fi
+    out=""
+    for ((i = 0; i < n; i++)); do
+      if [ "${i}" -lt "${num}" ]; then
+        [ "${i}" -ge "${top}" ] && [ "${i}" -lt $((top + height)) ] || continue
+      elif [ "${i}" -eq "${num}" ] && [ "${num}" -gt 0 ]; then
+        [ "${num}" -le "${height}" ] || out="${out}"$'\033[K'"     $((top + 1))-$((top + height > num ? num : top + height)) of ${num}"$'\n'
+        [ -z "${UI_NOTE:-}" ] || out="${out}"$'\n'"${UI_NOTE}"$'\n'
+        out="${out}"$'\n'
+      fi
+      key="${rows[i]%% *}"
+      [ "${#key}" -eq 1 ] || key=" "    # 10 and more have no key
+      row="${key}  $(ui_clean "${rows[i]#* }" 72)"
+      if [ "${i}" -eq "${cur}" ]; then out="${out}"$'\033[K \033[7m> '"${row} "$'\033[0m\n'
+      else out="${out}"$'\033[K   '"${row}"$'\n'; fi
     done
-    [ -z "${UI_NOTE:-}" ] || ui_print "\n${UI_NOTE//\\/}"
-    k="\n"
-    [ "${n}" -eq 0 ] || k="${k} $(ui_bold Enter) 1  "
-    if [ $((n - first)) -gt 9 ]; then k="${k} $(ui_bold n) $((n - first - 9)) more  "; keys="${keys}n"
-    elif [ "${first}" -gt 0 ]; then k="${k} $(ui_bold n) first page  "; keys="${keys}n"; fi
-    for x in "${extra[@]}"; do k="${k} $(ui_bold "${x%% *}") ${x#* }  "; keys="${keys}${x%% *}"; done
-    ui_print "${k} $(ui_bold s) shell"
-    k="$(ui_key "${keys}s")"
+    if [ -n "${header}" ]; then ui_clear; ui_print " $(ui_bold "$(ui_clean "${header}" 76)")\n"
+    elif [ "${drawn}" -gt 0 ]; then printf '\033[%dA' "${drawn}" >"${UI_TTY}"; fi
+    printf '%s' "${out}" >"${UI_TTY}"
+    drawn="$(printf '%s' "${out}" | wc -l)"
+
+    k="$(ui_key)"
     case "${k}" in
-      s) return 1 ;;
-      n) first=$((first + 9)); [ "${first}" -lt "${n}" ] || first=0 ;;
-      [1-9]) UI_CHOICE=$((first + k - 1)); return 0 ;;
-      *) UI_CHOICE="${k}"; return 0 ;;
+      up) cur=$(((cur + n - 1) % n)) ;;
+      down) cur=$(((cur + 1) % n)) ;;
+      home) cur=0 ;;
+      end) cur=$((n - 1)) ;;
+      pgup) cur=$((cur > height ? cur - height : 0)) ;;
+      pgdn) # to the last item first, then to the end
+        if [ "${cur}" -lt $((num - 1)) ]; then cur=$((cur + height < num ? cur + height : num - 1)); else cur=$((n - 1)); fi ;;
+      enter | right) UI_ROW="${rows[cur]%% *}"; return 0 ;;
+      eof) UI_ROW=s; return 0 ;;
+      left | esc) for row in "${rows[@]}"; do [ "${row%% *}" != b ] || { UI_ROW=b; return 0; }; done ;;
+      ?) for row in "${rows[@]}"; do [ "${row%% *}" != "${k}" ] || { UI_ROW="${k}"; return 0; }; done ;;
     esac
   done
+}
+
+# ui_yes YES NO: two rows, the first is preselected
+ui_yes() {
+  ui_print ""
+  UI_NOTE="" _ui_list "" "y $1" "n ${2:-No}"
+  [ "${UI_ROW}" = y ]
+}
+
+# ui_pick TITLE ITEM... -> UI_CHOICE (index), 1 = shell
+# UI_NOTE: lines below the items
+# UI_EXTRA="z Snapshots;u Unlock more": further rows; UI_CHOICE is then that letter
+ui_pick() {
+  local title="$1" i=0 x
+  local -a extra rows=()
+  IFS=';' read -ra extra <<<"${UI_EXTRA:-}"
+  shift
+  for x in "$@"; do i=$((i + 1)); rows+=("${i} ${x}"); done
+  _ui_list "${title}" "${rows[@]}" "${extra[@]}" "s Shell"
+  case "${UI_ROW}" in
+    s) return 1 ;;
+    [0-9]*) UI_CHOICE=$((UI_ROW - 1)) ;;
+    *) UI_CHOICE="${UI_ROW}" ;;
+  esac
 }
 
 # The unlock screen: ui_unlock NAME CAN_TRUST CHECK_FUNCTION [LINE...]
@@ -82,6 +131,7 @@ ui_pick() {
 # and 1, no passphrase asked.
 ui_unlock() {
   local name="$1" can_trust="$2" check="$3" line prompt action
+  local -a rows
   shift 3
   UI_PASS=""
   UI_ACTION=""
@@ -98,12 +148,19 @@ ui_unlock() {
       once) prompt="Passphrase to boot once" ;;
       menu) prompt="Passphrase to choose what to boot" ;;
     esac
-    printf ' %s (empty: other options): ' "${prompt}" >"${UI_TTY}"
+    printf ' %s (Enter: other options): ' "${prompt}" >"${UI_TTY}"
     IFS= _ui_read -rs UI_PASS || return 1
     ui_print ""
-    if [ -z "${UI_PASS}" ]; then
-      ui_print "\n $([ "${can_trust}" != 1 ] || printf '%s trust and boot   ' "$(ui_bold t)")$(ui_bold o) boot once   $(ui_bold m) boot menu   $([ -z "${UI_OTHER:-}" ] || printf '%s another system   ' "$(ui_bold a)")$(ui_bold s) shell   $(ui_bold r) reboot"
-      case "$(ui_key "$([ "${can_trust}" != 1 ] || printf t)om${UI_OTHER:+a}sr")" in
+    # an arrow at the prompt asks for the list, too
+    case "${UI_PASS}" in "" | $'\033['* | $'\033O'*)
+      UI_PASS=""
+      ui_print ""
+      rows=("o Boot once, without trusting this state" "m Choose the system and kernel")
+      [ "${can_trust}" != 1 ] || rows=("t Boot and trust this state" "${rows[@]}")
+      [ -z "${UI_OTHER:-}" ] || rows+=("a Unlock another system")
+      UI_NOTE="" _ui_list "" "${rows[@]}" "s Shell" "r Reboot"
+      ui_print ""
+      case "${UI_ROW}" in
         t) action=trust ;;
         o) action=once ;;
         m) action=menu ;;
@@ -111,8 +168,8 @@ ui_unlock() {
         r) sync; reboot -f; return 1 ;;
         *) return 1 ;;
       esac
-      continue
-    fi
+      continue ;;
+    esac
     printf ' Checking...' >"${UI_TTY}"
     if "${check}" "${UI_PASS}"; then
       ui_print " ok"

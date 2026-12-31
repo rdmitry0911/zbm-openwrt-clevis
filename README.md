@@ -125,7 +125,7 @@ ssh -i ~/.ssh/id_ed25519 -p 10039 root@127.0.0.1
 
 It lists what changed since the last trusted start. Enter the passphrase if the
 changes are yours: Ubuntu starts, and the next cold boot goes there without a
-question. An empty `Enter` offers boot once, boot menu, shell and reboot. With
+question. An empty `Enter` or an arrow key offers boot once, boot menu, shell and reboot. With
 `owrt.autostart=n` (the lab script sets it) run `zbm-start` first.
 
 The target's kernel options are read from its `/etc/kernel/cmdline`, not from
