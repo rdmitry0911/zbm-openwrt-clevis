@@ -861,8 +861,12 @@ imagebuilder_packages() {
       iputils-tracepath \
       jose \
       jq \
+      kmod-dm \
+      kmod-fs-btrfs \
+      kmod-fs-xfs \
       libatomic \
       libtirpc \
+      lvm2 \
       mtr-nojson \
       netcat \
       pciutils \
@@ -1013,6 +1017,16 @@ validate_rootfs() {
     "/libexec/init.d/50-import-pools" \
     "/libexec/hooks/early-setup.d/30-console-autosize.sh" \
     "/libexec/load_key.d/10-clevis-tpm2" \
+    "/libexec/zbm-block-boot" \
+    "/lib/zbm-ui.sh" \
+    "/lib/zbm-tpm.sh" \
+    "/lib/zbm-notify.sh" \
+    "/usr/bin/tpm2_eventlog" \
+    "/usr/bin/tpm2_pcrextend" \
+    "/usr/bin/hexdump" \
+    "/usr/sbin/cryptsetup" \
+    "/sbin/dmsetup" \
+    "/sbin/lvm" \
     "/etc/profile.d/zbm-autostart.sh" \
     "/usr/bin/zbm-kcl-apply" \
     "/usr/bin/zbm-auto-boot" \
@@ -1111,6 +1125,12 @@ validate_rootfs() {
   if ! grep -Rqs 'zbm-autoboot.failed' "${rootdir}/usr/bin/zbm-auto-boot" ||
      ! grep -Rqs 'zbm-autoboot.failed' "${rootdir}/etc/profile.d/zbm-autostart.sh"; then
     printf 'missing auto-failure gated login autostart support\n' >&2
+    missing=1
+  fi
+
+  # target options come from inside the encrypted system, never from ZFS properties
+  if ! grep -qs 'args="$(read_be_cmdline' "${rootdir}/lib/zfsbootmenu-core.sh"; then
+    printf 'zfsbootmenu-core.sh does not read /etc/kernel/cmdline of the boot environment\n' >&2
     missing=1
   fi
 

@@ -95,7 +95,7 @@ Typical generated entry:
 menuentry "OpenWrt ZBM UKI" {
     ostype Linux
     loader /EFI/OPENWRT/OPENWRT.EFI
-    options "rd.shell=0 console=ttyS0,115200n8 loglevel=8 ignore_loglevel clevis.decrypt=yes clevis.store=zfs clevis.pcr_ids=1,4,5,7,9 owrt.autostart=n owrt.auto_bootfs=rpool/ROOT/ubuntu_iu2exh"
+    options "rd.shell=0 console=ttyS0,115200n8 loglevel=8 ignore_loglevel clevis.decrypt=yes clevis.store=zfs owrt.auto_bootfs=rpool/ROOT/ubuntu_iu2exh"
 }
 ```
 
@@ -138,9 +138,41 @@ The minimal installation steps are:
    matching `refind_linux.conf` next to the `vmlinuz-*` image.
 3. Put the required runtime parameters into the selected rEFInd policy source.
 4. Ensure the target system layout matches the assumptions:
-   - encrypted ZFS root
-   - a valid keylocation on the encryption root
-   - donor runtime able to see the boot environment and kernels
+   - encrypted ZFS root with a valid keylocation on the encryption root, or
+     LUKS2 (next section)
+   - `/boot` inside the encryption
+   - the target's kernel options in its `/etc/kernel/cmdline`
+
+## Target system on LUKS
+
+Works with LVM on LUKS, LUKS on LVM, and LUKS alone. Requirements:
+
+- LUKS2 (`cryptsetup convert --type luks2` upgrades LUKS1; it needs the volume
+  closed and a header backup). LUKS1 also starts, but asks every time.
+- `/boot` on the encrypted volume, on the root filesystem or on a volume of its
+  own there. An unencrypted `/boot` is refused.
+- a key of its own for the target's initramfs, which opens the disk a second
+  time after the hand-over. Without it the system asks for the passphrase again.
+  The key file lies only inside the encrypted volume. For Debian and Ubuntu:
+
+```sh
+install -d -m 700 /etc/cryptsetup-keys.d
+( umask 077; head -c 64 /dev/urandom > /etc/cryptsetup-keys.d/root.key )
+cryptsetup luksAddKey /dev/nvme0n1p3 /etc/cryptsetup-keys.d/root.key
+# /etc/crypttab: NAME UUID=... /etc/cryptsetup-keys.d/root.key luks
+echo 'KEYFILE_PATTERN="/etc/cryptsetup-keys.d/*.key"' >> /etc/cryptsetup-initramfs/conf-hook
+echo 'UMASK=0077' >> /etc/initramfs-tools/initramfs.conf
+update-initramfs -u -k all
+```
+
+  With dracut (Fedora, RHEL): the same key file and `crypttab` line, and
+  `install_items+=" /etc/cryptsetup-keys.d/root.key /etc/crypttab "` in
+  `/etc/dracut.conf.d/luks-key.conf`, then `dracut -f --regenerate-all`.
+
+- `owrt.auto_root=/dev/VG/LV` (or `UUID=...`) in the options, if the machine has
+  ZFS too or several systems. Otherwise nothing: the system is found.
+
+The first start asks for the passphrase and stores the seal in the LUKS header.
 
 ## Notes about the lab harness
 

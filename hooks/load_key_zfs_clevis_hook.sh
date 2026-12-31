@@ -1,80 +1,32 @@
 #!/bin/bash
+# load_key hook: unlocks the encryption root of the boot environment.
+#
+# Automatic phase: the key comes from a JWE (clevis format) that the TPM opens
+# only in the state the operator trusted last. Anything else is a refusal with
+# the reason; no prompts.
+# Manual phase (after a login): the same attempt, then one screen that says what
+# changed and takes the passphrase; by default that also trusts this state.
+#
+# Expects: keylocation=file:///... (the key file is embedded in the target's
+# initramfs, inside the encrypted pool) or osxpve.handover. Settings: kcl.env
+# written by zbm-kcl-apply.
+#
+# arg1: encryption root; returns 0 unlocked (key file in place), 1 failed,
+# 2 not ours / declined.
 
-[ -r /etc/zfsbootmenu-kcl.env ] && source /etc/zfsbootmenu-kcl.env
-[ -r /run/zbm-runtime/kcl.env ] && source /run/zbm-runtime/kcl.env
+for _f in /etc/zfsbootmenu-kcl.env /run/zbm-runtime/kcl.env; do
+  # shellcheck disable=SC1090
+  [ -r "${_f}" ] && source "${_f}"
+done
 
-###############
-### clevis hook
-###############
-
-#   Requirements:
-#
-# - OTB clevis (full set) and optionally dropbear packages are embedded in zfsbootmenu
-# - latchset.clevis:decrypt=yes user property has to be added in advance to the encrypted dataset for automatic decryption
-#   The value of this property should be authorized key for ssh login to zfsbootmenu as a root. 
-#   Valid example: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhw5gGy/g9CM8PlB23Ag1RMgPfUoXu2tKELP9FIOcK4 rdmitry0911@gmail.com"
-#   These properties are used to configure root ssh accsess to ZBM. I use this way of passing dropbear config to avoid rebuilding of ZBM 
-#   for running on another host. In case there is no need to access ZBM via ssh these properties are not needed
-# - /boot directory should reside inside the encrypted dataset
-# - keylocation of the encrypted dataset should be set to file:///some/file Valid example: file:///etc/zfs/keys/rpool.key and this file
-#   should be embedded to initramfs of the target system. It is safe as initramfs  is located in encrypted /boot directory (see ove note)
-# - To avoid conflicts with existing files in ZBM, it is a good idea to create a subfolder in /etc/zfs and put a keyfile there with 
-#   unique name
-#
-#
-# The logic of the module is this:
-# - Before asking the passphrase in zfsbootmenu this module checks if the volume is eligable for automatic unlocking
-# - if yes, it
-#       1. Trys to decrypt the passphrase stored in a special property in encrypted format. The script uses clevis and tpm2 for that
-#       2. In case of failure it asks the user a passphrase and check if it is valid
-#       3. Valid passphrase is stored in clear text in keylocation (in fact in RAM) and in encrypted format bound to tpm2 in a special
-#          user property latchset.clevis:jwe of the encrypted dataset for next boots
-# - Then module returns the control back to ZBM
-#
-# arg1: ZFS filesystem
-# prints: nothing
-# asks: passphrase
-# returns: 0 on success, 1 on failure
-#
-
-CLEVIS_CHECK_1=""
-CLEVIS_CHECK_4=""
-CLEVIS_CHECK_5=""
-CLEVIS_CHECK_7=""
-CLEVIS_CHECK_9=""
 CLEVIS_HOOK_LOG=/tmp/load-key-clevis-hook.log
 CLEVIS_EFIVAR_GUID="55555555-5555-5555-5555-555555555555"
-
-init_hook_log()
-{
-  : > "${CLEVIS_HOOK_LOG}" 2>/dev/null || true
-  chmod 0600 "${CLEVIS_HOOK_LOG}" 2>/dev/null || true
-}
-
-log_hook()
-{
-  local level pri msg
-
-  level="${1:-notice}"
-  msg="${2:-}"
-
-  [ -n "${msg}" ] || return 0
-  printf '%s\n' "${msg}" >> "${CLEVIS_HOOK_LOG}" 2>/dev/null || true
-
-  if command -v logger >/dev/null 2>&1; then
-    logger -t zbm-clevis-hook -- "${msg}" 2>/dev/null || true
-  fi
-
-  case "${level}" in
-    debug) pri=7 ;;
-    info|notice) pri=6 ;;
-    warn|warning) pri=4 ;;
-    err|error) pri=3 ;;
-    *) pri=5 ;;
-  esac
-
-  printf '<%s>%s\n' "${pri}" "[zbm-clevis-hook] ${msg}" >/dev/kmsg 2>/dev/null || true
-}
+WORK=/run/zbm-clevis
+source /lib/zbm-ui.sh
+source /lib/zbm-tpm.sh
+source /lib/zbm-notify.sh
+umask 077
+mkdir -p "${WORK}"
 
 clevis_decrypt_to_file()
 {
@@ -82,13 +34,6 @@ clevis_decrypt_to_file()
   local outfile="$2"
 
   printf '%s' "${payload}" | clevis decrypt > "${outfile}" 2>>"${CLEVIS_HOOK_LOG}"
-}
-
-clevis_decrypt_check()
-{
-  local payload="$1"
-
-  printf '%s' "${payload}" | clevis decrypt > /dev/null 2>>"${CLEVIS_HOOK_LOG}"
 }
 
 zfs_load_key_check_file()
@@ -120,7 +65,7 @@ mark_keyfile_created()
 {
   local path="$1"
 
-  : > "$(keyfile_marker "${path}")" 2>/dev/null || true
+  printf '%s' "${path}" >"$(keyfile_marker "${path}")" 2>/dev/null || true
 }
 
 keyfile_created_by_hook()
@@ -200,468 +145,12 @@ unlock_dataset_clevis_allowed()
   return 1
 }
 
-pcr_check_status()
-{
-  local payload="$1"
-
-  [ -n "${payload}" ] || {
-    printf '%s' '-'
-    return 0
-  }
-
-  if clevis_decrypt_check "${payload}"; then
-    printf '%s' 'OK'
-  else
-    printf '%s' 'FAIL'
-  fi
-}
-
-kcl_get()
-{
-        local key value
-
-        for key in "$@"; do
-                case "$key" in
-                        clevis.decrypt)
-                                [ -n "${ZBM_CLEVIS_DECRYPT:-}" ] && { printf '%s' "${ZBM_CLEVIS_DECRYPT}"; return 0; }
-                                ;;
-                        clevis.store)
-                                [ -n "${ZBM_CLEVIS_STORE:-}" ] && { printf '%s' "${ZBM_CLEVIS_STORE}"; return 0; }
-                                ;;
-                        clevis.file_location)
-                                [ -n "${ZBM_CLEVIS_FILE_LOCATION:-}" ] && { printf '%s' "${ZBM_CLEVIS_FILE_LOCATION}"; return 0; }
-                                ;;
-                        clevis.pcr_ids)
-                                [ -n "${ZBM_CLEVIS_PCR_IDS:-}" ] && { printf '%s' "${ZBM_CLEVIS_PCR_IDS}"; return 0; }
-                                ;;
-                        clevis.reseal_key_fwcfg)
-                                [ -n "${ZBM_CLEVIS_RESEAL_KEY_FWCFG:-}" ] && { printf '%s' "${ZBM_CLEVIS_RESEAL_KEY_FWCFG}"; return 0; }
-                                ;;
-                        clevis.reseal_key_blockdev)
-                                [ -n "${ZBM_CLEVIS_RESEAL_KEY_BLOCKDEV:-}" ] && { printf '%s' "${ZBM_CLEVIS_RESEAL_KEY_BLOCKDEV}"; return 0; }
-                                ;;
-                        clevis.host)
-                                value="$(awk -v key="${key}" '
-                                        {
-                                                for (i = 1; i <= NF; i++) {
-                                                        if ($i ~ ("^" key "=")) {
-                                                                sub("^" key "=", "", $i)
-                                                                print $i
-                                                                exit
-                                                        }
-                                                }
-                                        }
-                                ' /proc/cmdline)"
-                                [ -n "${value}" ] && { printf '%s' "${value}"; return 0; }
-                                [ -n "${ZBM_HOST:-}" ] && { printf '%s' "${ZBM_HOST}"; return 0; }
-                                ;;
-                        clevis.tag)
-                                [ -n "${ZBM_CLEVIS_TAG:-}" ] && { printf '%s' "${ZBM_CLEVIS_TAG}"; return 0; }
-                                ;;
-                        clevis.CHAT_ID)
-                                [ -n "${ZBM_CLEVIS_CHAT_ID:-}" ] && { printf '%s' "${ZBM_CLEVIS_CHAT_ID}"; return 0; }
-                                ;;
-                        clevis.API_TOKEN)
-                                [ -n "${ZBM_CLEVIS_API_TOKEN:-}" ] && { printf '%s' "${ZBM_CLEVIS_API_TOKEN}"; return 0; }
-                                ;;
-                esac
-
-                value="$(awk -v key="${key}" '
-                        {
-                                for (i = 1; i <= NF; i++) {
-                                        if ($i ~ ("^" key "=")) {
-                                                sub("^" key "=", "", $i)
-                                                print $i
-                                                exit
-                                        }
-                                }
-                        }
-                ' /proc/cmdline)"
-                [ -n "${value}" ] && { printf '%s' "${value}"; return 0; }
-        done
-
-        return 1
-}
-
-detect_host_name()
-{
-  local host
-
-  host="$(kcl_get clevis.host owrt.host || true)"
-  [ -n "${host}" ] || host="$(hostname 2>/dev/null || true)"
-  [ -n "${host}" ] || host="$(uname -n 2>/dev/null || true)"
-  printf '%s' "${host:-unknown-host}"
-}
-
-ignored_ifname()
-{
-  case "${1}" in
-    lo|br-*|ifb*|sit*|tun*|tap*|veth*|docker*|virbr*)
-      return 0
-      ;;
-  esac
-
-  return 1
-}
-
-is_wireless_ifname()
-{
-  local ifn
-
-  ifn="${1}"
-  [ -d "/sys/class/net/${ifn}/wireless" ] && return 0
-  [ -e "/sys/class/net/${ifn}/phy80211" ] && return 0
-  return 1
-}
-
-discover_ethernet_ifname()
-{
-  local ifn
-
-  for ifn in /sys/class/net/*; do
-    ifn="${ifn##*/}"
-    ignored_ifname "${ifn}" && continue
-    is_wireless_ifname "${ifn}" && continue
-    [ -e "/sys/class/net/${ifn}/device" ] || continue
-    printf '%s\n' "${ifn}"
-    return 0
-  done
-
-  return 1
-}
-
-discover_wireless_ifname()
-{
-  local ifn
-
-  for ifn in /sys/class/net/*; do
-    ifn="${ifn##*/}"
-    ignored_ifname "${ifn}" && continue
-    is_wireless_ifname "${ifn}" || continue
-    printf '%s\n' "${ifn}"
-    return 0
-  done
-
-  return 1
-}
-
-discover_ifname()
-{
-  discover_ethernet_ifname || discover_wireless_ifname
-}
-
-ip_for_ifname()
-{
-  local ifn
-
-  ifn="${1}"
-  [ -n "${ifn}" ] || return 1
-  if command -v ip >/dev/null 2>&1; then
-    ip -o -4 addr show dev "${ifn}" scope global 2>/dev/null | awk '
-      {
-        split($4, a, "/")
-        print a[1]
-        exit
-      }
-    '
-  fi
-}
-
-detect_primary_ip()
-{
-  local ip target_if
-
-  target_if="${ZBM_WAN_IFNAME:-${ZBM_NET_IFNAME:-}}"
-  [ -n "${target_if}" ] || target_if="$(discover_ifname || true)"
-  if command -v ip >/dev/null 2>&1; then
-    if [ -n "${target_if}" ]; then
-      ip="$(ip_for_ifname "${target_if}" || true)"
-    fi
-    if [ -z "${ip:-}" ]; then
-      ip="$(ip -o -4 addr show up scope global 2>/dev/null | awk '
-        $2 != "lo" {
-          split($4, a, "/")
-          print a[1]
-          exit
-        }
-      ')"
-    fi
-  fi
-
-  if [ -z "${ip:-}" ] && command -v ifconfig >/dev/null 2>&1; then
-    ip="$(ifconfig 2>/dev/null | awk '
-      /^[a-zA-Z0-9]/ { iface=$1; sub(/:$/, "", iface) }
-      $1 == "inet" && iface != "lo" { print $2; exit }
-      /inet addr:/ && iface != "lo" {
-        sub(/^addr:/, "", $2)
-        print $2
-        exit
-      }
-    ')"
-  fi
-
-  printf '%s' "${ip:-unknown-ip}"
-}
-
-network_status_summary()
-{
-  local wan_if wwan_if wan_ip wwan_ip
-
-  wan_if="${ZBM_WAN_IFNAME:-${ZBM_NET_IFNAME:-}}"
-  if [ -z "${wan_if}" ] || [ ! -e "/sys/class/net/${wan_if}" ]; then
-    wan_if="$(discover_ethernet_ifname || true)"
-  fi
-
-  wwan_if="${ZBM_WWAN_IFNAME:-${ZBM_WIFI_IFNAME:-}}"
-  if [ -z "${wwan_if}" ] || [ ! -e "/sys/class/net/${wwan_if}" ]; then
-    wwan_if="$(discover_wireless_ifname || true)"
-  fi
-
-  wan_ip="$(ip_for_ifname "${wan_if}" || true)"
-  wwan_ip="$(ip_for_ifname "${wwan_if}" || true)"
-
-  printf 'wan(%s)=%s wwan(%s)=%s' \
-    "${wan_if:-absent}" "${wan_ip:-down}" \
-    "${wwan_if:-absent}" "${wwan_ip:-down}"
-}
-
-apply_runtime_network_for_notify()
-{
-  [ "${ZBM_NOTIFY_NETWORK_APPLIED:-0}" = "1" ] && return 0
-  ZBM_NOTIFY_NETWORK_APPLIED=1
-
-  if [ -x /usr/bin/zbm-network-up ]; then
-    if /usr/bin/zbm-network-up >>"${CLEVIS_HOOK_LOG}" 2>&1; then
-      log_hook notice "telegram notify: runtime network reapplied from kcl"
-    else
-      log_hook warn "telegram notify: runtime network reapply failed"
-    fi
-  fi
-}
-
-wait_for_network()
-{
-  local tries ip
-
-  tries="${1:-10}"
-  while [ "${tries}" -gt 0 ]; do
-    ip="$(detect_primary_ip)"
-    if [ -n "${ip}" ] && [ "${ip}" != "unknown-ip" ]; then
-      return 0
-    fi
-    sleep 1
-    tries=$((tries - 1))
-  done
-
-  return 1
-}
-
-url_encode()
-{
-  local input output i char hex
-
-  input="${1}"
-  output=""
-
-  LC_ALL=C
-  for ((i = 0; i < ${#input}; i++)); do
-    char="${input:i:1}"
-    case "${char}" in
-      [a-zA-Z0-9.~_-])
-        output="${output}${char}"
-        ;;
-      *)
-        printf -v hex '%02X' "'${char}"
-        output="${output}%${hex}"
-        ;;
-    esac
-  done
-
-  printf '%s' "${output}"
-}
-
-send_telegram_message()
-{
-  local token chat text body rc response_file response_text stderr_file stderr_text client
-
-  token="$(kcl_get clevis.API_TOKEN || true)"
-  chat="$(kcl_get clevis.CHAT_ID || true)"
-  text="${1}"
-
-  [ -n "${token}" ] || {
-    log_hook debug "telegram notify skipped: clevis.API_TOKEN is empty"
-    return 0
-  }
-  [ -n "${chat}" ] || {
-    log_hook debug "telegram notify skipped: clevis.CHAT_ID is empty"
-    return 0
-  }
-  if command -v uclient-fetch >/dev/null 2>&1; then
-    client="uclient-fetch"
-  elif command -v wget >/dev/null 2>&1; then
-    client="wget"
-  else
-    log_hook warn "telegram notify skipped: no HTTPS client is available in runtime"
-    return 0
-  fi
-
-  apply_runtime_network_for_notify
-
-  if wait_for_network 15; then
-    log_hook notice "telegram notify: network became ready before send"
-  else
-    log_hook warn "telegram notify: network still not ready, trying ${client} anyway"
-  fi
-
-  body="chat_id=$(url_encode "${chat}")&text=$(url_encode "${text}")"
-  response_file="$(mktemp)"
-  stderr_file="$(mktemp)"
-  "${client}" -q -O "${response_file}" --timeout=15 \
-    --header='Content-Type: application/x-www-form-urlencoded' \
-    --post-data="${body}" \
-    "https://api.telegram.org/bot${token}/sendMessage" \
-    2>"${stderr_file}"
-  rc=$?
-
-  response_text="$(tr '\n' ' ' < "${response_file}" 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-240)"
-  stderr_text="$(tr '\n' ' ' < "${stderr_file}" 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-240)"
-  rm -f "${response_file}"
-  rm -f "${stderr_file}"
-
-  if [ "${rc}" -eq 0 ]; then
-    log_hook notice "telegram notify: ${client} rc=${rc}"
-    [ -n "${response_text}" ] && log_hook debug "telegram notify response: ${response_text}"
-    [ -n "${stderr_text}" ] && log_hook debug "telegram notify ${client} stderr: ${stderr_text}"
-  else
-    log_hook warn "telegram notify: ${client} rc=${rc}"
-    [ -n "${response_text}" ] && log_hook warn "telegram notify response: ${response_text}"
-    [ -n "${stderr_text}" ] && log_hook warn "telegram notify ${client} stderr: ${stderr_text}"
-  fi
-}
-
-pcr_status_summary()
-{
-  printf '1=%s 4=%s 5=%s 7=%s 9=%s' \
-    "${CLEVIS_CHECK_1:--}" \
-    "${CLEVIS_CHECK_4:--}" \
-    "${CLEVIS_CHECK_5:--}" \
-    "${CLEVIS_CHECK_7:--}" \
-    "${CLEVIS_CHECK_9:--}"
-}
-
-failed_pcr_list()
-{
-  local configured item status out
-
-  configured="$(kcl_get clevis.pcr_ids || printf '1,4,5,7,9')"
-  out=""
-
-  OLDIFS="${IFS}"
-  IFS=', '
-  for item in ${configured}; do
-    case "${item}" in
-      1) status="${CLEVIS_CHECK_1:--}" ;;
-      4) status="${CLEVIS_CHECK_4:--}" ;;
-      5) status="${CLEVIS_CHECK_5:--}" ;;
-      7) status="${CLEVIS_CHECK_7:--}" ;;
-      9) status="${CLEVIS_CHECK_9:--}" ;;
-      *) status="-" ;;
-    esac
-    if [ "${status}" = "FAIL" ]; then
-      [ -z "${out}" ] && out="${item}" || out="${out},${item}"
-    fi
-  done
-  IFS="${OLDIFS}"
-
-  printf '%s' "${out:-none}"
-}
-
-notify_autoboot_failure()
-{
-  local dataset reason host ip network msg pcr_ids pcr_status pcr_failed
-
-  is_manual_phase && return 0
-
-  dataset="${1}"
-  reason="${2}"
-  apply_runtime_network_for_notify
-  host="$(detect_host_name)"
-  ip="$(detect_primary_ip)"
-  network="$(network_status_summary)"
-  pcr_ids="$(kcl_get clevis.pcr_ids || printf '1,4,5,7,9')"
-  pcr_status="$(pcr_status_summary)"
-  pcr_failed="$(failed_pcr_list)"
-  msg="Clevis auto-unlock failed on ${host}
-IP: ${ip}
-Network: ${network}
-Dataset: ${dataset}
-Reason: ${reason}
-Configured PCRs: ${pcr_ids}
-PCR status: ${pcr_status}
-Failed PCRs: ${pcr_failed}"
-
-  send_telegram_message "${msg}"
-}
-
 get_fs_value()
 {
         fs="$1"
         value=$2
 
         zfs get -H -ovalue "$value" "$fs" 2> /dev/null
-}
-
-store_clevis_jwe_zfs()
-{
-  local dataset="$1"
-
-  zfs set latchset.clevis:jwe="$(cat /tmp/clevis_zfs.jwe)" "$dataset" || return 1
-  zfs set latchset.clevis:jwe_1="$(cat /tmp/clevis_zfs_1.jwe)" "$dataset" || return 1
-  zfs set latchset.clevis:jwe_4="$(cat /tmp/clevis_zfs_4.jwe)" "$dataset" || return 1
-  zfs set latchset.clevis:jwe_5="$(cat /tmp/clevis_zfs_5.jwe)" "$dataset" || return 1
-  zfs set latchset.clevis:jwe_7="$(cat /tmp/clevis_zfs_7.jwe)" "$dataset" || return 1
-  zfs set latchset.clevis:jwe_9="$(cat /tmp/clevis_zfs_9.jwe)" "$dataset" || return 1
-}
-
-seal_clevis_jwe_files()
-{
-  local secret="$1"
-  local pcr_ids="$2"
-  local rc=0
-  local file
-
-  rm -f /tmp/clevis_zfs.jwe \
-    /tmp/clevis_zfs_1.jwe \
-    /tmp/clevis_zfs_4.jwe \
-    /tmp/clevis_zfs_5.jwe \
-    /tmp/clevis_zfs_7.jwe \
-    /tmp/clevis_zfs_9.jwe
-
-  printf '%s' "$secret" | clevis encrypt tpm2 "{\"pcr_ids\":\"${pcr_ids}\",\"pcr_bank\":\"sha256\"}" > /tmp/clevis_zfs.jwe 2>>"${CLEVIS_HOOK_LOG}" || rc=1
-  printf '%s' "OK" | clevis encrypt tpm2 '{"pcr_ids":"1","pcr_bank":"sha256"}' > /tmp/clevis_zfs_1.jwe 2>>"${CLEVIS_HOOK_LOG}" || rc=1
-  printf '%s' "OK" | clevis encrypt tpm2 '{"pcr_ids":"4","pcr_bank":"sha256"}' > /tmp/clevis_zfs_4.jwe 2>>"${CLEVIS_HOOK_LOG}" || rc=1
-  printf '%s' "OK" | clevis encrypt tpm2 '{"pcr_ids":"5","pcr_bank":"sha256"}' > /tmp/clevis_zfs_5.jwe 2>>"${CLEVIS_HOOK_LOG}" || rc=1
-  printf '%s' "OK" | clevis encrypt tpm2 '{"pcr_ids":"7","pcr_bank":"sha256"}' > /tmp/clevis_zfs_7.jwe 2>>"${CLEVIS_HOOK_LOG}" || rc=1
-  printf '%s' "OK" | clevis encrypt tpm2 '{"pcr_ids":"9","pcr_bank":"sha256"}' > /tmp/clevis_zfs_9.jwe 2>>"${CLEVIS_HOOK_LOG}" || rc=1
-
-  if [[ "$rc" != "0" ]]; then
-    rm -f /tmp/clevis_zfs.jwe \
-      /tmp/clevis_zfs_1.jwe \
-      /tmp/clevis_zfs_4.jwe \
-      /tmp/clevis_zfs_5.jwe \
-      /tmp/clevis_zfs_7.jwe \
-      /tmp/clevis_zfs_9.jwe
-    return 1
-  fi
-
-  for file in /tmp/clevis_zfs.jwe \
-    /tmp/clevis_zfs_1.jwe \
-    /tmp/clevis_zfs_4.jwe \
-    /tmp/clevis_zfs_5.jwe \
-    /tmp/clevis_zfs_7.jwe \
-    /tmp/clevis_zfs_9.jwe; do
-    [ -s "$file" ] || return 1
-  done
 }
 
 ensure_efivarfs()
@@ -770,7 +259,8 @@ efivar_jwe_scan_name_allowed()
   esac
 
   case "${var}" in
-    ClevisJWE_1|ClevisJWE_4|ClevisJWE_5|ClevisJWE_7|ClevisJWE_9|*_1|*_4|*_5|*_7|*_9)
+    # the state next to a seal; _1 ... _9: per-PCR probes of older images
+    *_state|*_1|*_4|*_5|*_7|*_9)
       return 1
       ;;
   esac
@@ -1073,54 +563,6 @@ is_manual_phase()
   ! is_auto_phase && [ -e /run/zbm-autoboot.done ]
 }
 
-reset_pcr_statuses()
-{
-  CLEVIS_CHECK_1="-"
-  CLEVIS_CHECK_4="-"
-  CLEVIS_CHECK_5="-"
-  CLEVIS_CHECK_7="-"
-  CLEVIS_CHECK_9="-"
-}
-
-populate_pcr_statuses()
-{
-  local dataset="$1"
-  local store="$2"
-  local store_path="${3:-}"
-
-  reset_pcr_statuses
-
-  if [[ "$store" == "zfs" ]]; then
-    CLEVIS_CHECK_1="$(zfs get -H -p -o value latchset.clevis:jwe_1 -s local "$dataset" 2>/dev/null || true)"
-    CLEVIS_CHECK_4="$(zfs get -H -p -o value latchset.clevis:jwe_4 -s local "$dataset" 2>/dev/null || true)"
-    CLEVIS_CHECK_5="$(zfs get -H -p -o value latchset.clevis:jwe_5 -s local "$dataset" 2>/dev/null || true)"
-    CLEVIS_CHECK_7="$(zfs get -H -p -o value latchset.clevis:jwe_7 -s local "$dataset" 2>/dev/null || true)"
-    CLEVIS_CHECK_9="$(zfs get -H -p -o value latchset.clevis:jwe_9 -s local "$dataset" 2>/dev/null || true)"
-  elif [[ "$store" == "efi" ]]; then
-    ensure_efivarfs || return 1
-    CLEVIS_CHECK_1="$(read_efivar_payload_for "$dataset" "_1")"
-    CLEVIS_CHECK_4="$(read_efivar_payload_for "$dataset" "_4")"
-    CLEVIS_CHECK_5="$(read_efivar_payload_for "$dataset" "_5")"
-    CLEVIS_CHECK_7="$(read_efivar_payload_for "$dataset" "_7")"
-    CLEVIS_CHECK_9="$(read_efivar_payload_for "$dataset" "_9")"
-  elif [[ "$store" == "vfat" ]]; then
-    [ -n "${store_path}" ] || return 1
-    mount_jwe_store "$store_path" ro || return 1
-    CLEVIS_CHECK_1="$(read_jwe_store_dataset_file "$dataset" "_1" 2>/dev/null || true)"
-    CLEVIS_CHECK_4="$(read_jwe_store_dataset_file "$dataset" "_4" 2>/dev/null || true)"
-    CLEVIS_CHECK_5="$(read_jwe_store_dataset_file "$dataset" "_5" 2>/dev/null || true)"
-    CLEVIS_CHECK_7="$(read_jwe_store_dataset_file "$dataset" "_7" 2>/dev/null || true)"
-    CLEVIS_CHECK_9="$(read_jwe_store_dataset_file "$dataset" "_9" 2>/dev/null || true)"
-    umount_jwe_store
-  fi
-
-  CLEVIS_CHECK_1="$(pcr_check_status "$CLEVIS_CHECK_1")"
-  CLEVIS_CHECK_4="$(pcr_check_status "$CLEVIS_CHECK_4")"
-  CLEVIS_CHECK_5="$(pcr_check_status "$CLEVIS_CHECK_5")"
-  CLEVIS_CHECK_7="$(pcr_check_status "$CLEVIS_CHECK_7")"
-  CLEVIS_CHECK_9="$(pcr_check_status "$CLEVIS_CHECK_9")"
-}
-
 read_reseal_key_fwcfg()
 {
   local dataset="$1"
@@ -1202,301 +644,239 @@ read_reseal_key_unattended()
   read_reseal_key_fwcfg "${dataset}" || read_reseal_key_blockdev "${dataset}"
 }
 
-reseal_data_set()
-{
-  PCR_IDS="$(kcl_get clevis.pcr_ids || printf '1,4,5,7,9')"
+# --- seal and state in the chosen store ---
 
-  echo >&2
-  echo "Automatic clevis unlock failed for ${1}." >&2
-  echo "PCR status: 1=${CLEVIS_CHECK_1} 4=${CLEVIS_CHECK_4} 5=${CLEVIS_CHECK_5} 7=${CLEVIS_CHECK_7} 9=${CLEVIS_CHECK_9}" >&2
-  echo "Configured PCRs: ${PCR_IDS}" >&2
-  read -r -p "Reseal password [yes/no]: " SRESEAL
-  seq=3
-  if [[ "$SRESEAL" == "yes" || "$SRESEAL" == "y" ]]; then
-    while [[ "$seq" -gt 0 ]]
-    do
-      read -r -s -p "Enter ZFS password for ${1} (${seq} attempt(s) left): " PASS
-      echo >&2
-      zfs_load_key_check_prompt "$1" "$PASS"
-      res=$?
-      if [[ "$res" == "0" ]]; then
-        seq=0
+# prints the store for this dataset: clevis.store, else where a seal exists
+seal_store()
+{
+  local dataset="$1" store
+
+  store="$(kcl_get clevis.store || true)"
+  if [ -z "${store}" ]; then
+    if [ "$(zfs get -H -p -o value latchset.clevis:jwe -s local "${dataset}" 2>/dev/null || echo -)" != "-" ]; then
+      store=zfs
+    elif ensure_efivarfs >/dev/null 2>&1 && has_efivar_jwe_payload_for "${dataset}"; then
+      store=efi
+    elif [ -n "$(kcl_get clevis.file_location || true)" ]; then
+      store=vfat
+    else
+      store=zfs
+    fi
+  fi
+  printf '%s' "${store}"
+}
+
+# read_seal DATASET STORE SUFFIX: the JWE ("") or its state ("_state")
+read_seal()
+{
+  local dataset="$1" store="$2" suffix="$3" value
+
+  case "${store}" in
+    zfs)
+      if [ "${suffix}" = _state ]; then
+        zfs get -H -p -o value latchset.clevis:state -s local "${dataset}" 2>/dev/null | jose b64 dec -i- -O- 2>/dev/null
       else
-        seq=$((seq - 1))
-        PASS=""
+        value="$(zfs get -H -p -o value latchset.clevis:jwe -s local "${dataset}" 2>/dev/null || true)"
+        [ "${value}" = "-" ] || printf '%s' "${value}"
       fi
+      ;;
+    efi)
+      ensure_efivarfs && read_efivar_payload_for "${dataset}" "${suffix}"
+      ;;
+    vfat)
+      mount_jwe_store "$(kcl_get clevis.file_location || true)" ro || return 1
+      read_jwe_store_dataset_file "${dataset}" "${suffix}" 2>/dev/null
+      umount_jwe_store
+      ;;
+  esac
+}
+
+write_seal_zfs()
+{
+  local dataset="$1" n
+
+  zfs set latchset.clevis:jwe="$(cat "${WORK}/jwe")" "${dataset}" || return 1
+  zfs set latchset.clevis:state="$(jose b64 enc -I "${WORK}/state")" "${dataset}" || return 1
+  for n in 1 4 5 7 9; do zfs inherit "latchset.clevis:jwe_${n}" "${dataset}" 2>/dev/null; done
+  return 0
+}
+
+write_seal_efi()
+{
+  local dataset="$1" rc=0 n f
+
+  ensure_efivarfs || return 1
+  mount -o rw,remount /sys/firmware/efi/efivars || return 1
+  # the per-PCR probes of older images only take NVRAM
+  for n in 1 4 5 7 9; do
+    for f in "ClevisJWE_$(clevis_store_tag "${dataset}")_${n}" "ClevisJWE_${n}"; do
+      f="/sys/firmware/efi/efivars/${f}-${CLEVIS_EFIVAR_GUID}"
+      [ -e "${f}" ] && { chattr -i "${f}"; rm -f "${f}"; } 2>/dev/null
     done
-    echo "$PASS"
-    return 0
-  else
-    # In fact we don't want to reseal
-    echo ""
+  done
+  write_efivar_payload_for "${dataset}" "${WORK}/jwe" || rc=1
+  write_efivar_payload_for "${dataset}" "${WORK}/state" "_state" || rc=1
+  mount -o ro,remount /sys/firmware/efi/efivars
+  return "${rc}"
+}
+
+write_seal_vfat()
+{
+  local dataset="$1" rc=0 n
+
+  mount_jwe_store "$(kcl_get clevis.file_location || true)" rw || return 1
+  write_jwe_store_dataset_file "${dataset}" "${WORK}/jwe" || rc=1
+  write_jwe_store_dataset_file "${dataset}" "${WORK}/state" "_state" || rc=1
+  write_jwe_store_generic_file "${WORK}/jwe" || rc=1
+  write_jwe_store_generic_file "${WORK}/state" "_state" || rc=1
+  for n in 1 4 5 7 9; do
+    rm -f "$(jwe_store_path)/$(jwe_store_filename "${dataset}" "_${n}")" "$(jwe_store_path)/Clevis.JWE_${n}"
+  done
+  umount_jwe_store
+  return "${rc}"
+}
+
+# unseal DATASET STORE OUTFILE: a stored seal opens and its key fits the dataset
+unseal()
+{
+  local dataset="$1" store="$2" out="$3" jwe
+
+  case "${store}" in
+    efi) ensure_efivarfs && unlock_efi_jwe_to_file "${dataset}" "${out}" ;;
+    vfat) unlock_vfat_jwe_to_file "${dataset}" "${out}" "$(kcl_get clevis.file_location || true)" ;;
+    *)
+      jwe="$(read_seal "${dataset}" zfs "")"
+      [ -n "${jwe}" ] && clevis_decrypt_to_file "${jwe}" "${out}" && zfs_load_key_check_file "${dataset}" "${out}"
+      ;;
+  esac
+}
+
+# trust DATASET STORE PASSPHRASE: seal the key to this boot, store it, read it back
+trust()
+{
+  local dataset="$1" store="$2" pass="$3" rc=1
+
+  if printf '%s' "${pass}" | zbm_seal >"${WORK}/jwe" 2>>"${CLEVIS_HOOK_LOG}" && [ -s "${WORK}/jwe" ]; then
+    zbm_state_now >"${WORK}/state"
+    case "${store}" in
+      zfs) with_rw_pool "${dataset%%/*}" write_seal_zfs "${dataset}" ;;
+      efi) write_seal_efi "${dataset}" ;;
+      vfat) write_seal_vfat "${dataset}" ;;
+      *) false ;;
+    esac >>"${CLEVIS_HOOK_LOG}" 2>&1 && unseal "${dataset}" "${store}" "${WORK}/verify" && rc=0
+  fi
+  zbm_wipe "${WORK}/verify"
+  rm -f "${WORK}/jwe" "${WORK}/state"
+  return "${rc}"
+}
+
+# --- the hook ---
+
+put_key()
+{
+  mkdir -p "$(dirname "${KEYFILE}")"
+  printf '%s\n' "$1" >"${KEYFILE}"
+  mark_keyfile_created "${KEYFILE}"
+}
+
+check_pass() { zfs_load_key_check_prompt "${unlock_dataset}" "$1"; }
+
+load_key_clevis()
+{
+  local dataset="$1" store pass="" can_trust=1 why handover=""
+  local -a lines
+
+  unlock_dataset="$(dataset_encryption_root "${dataset}" || printf '%s' "${dataset}")"
+  init_hook_log
+  exec 2>>"${CLEVIS_HOOK_LOG}"   # the screen is for the operator
+  unlock_dataset_clevis_allowed "${unlock_dataset}" || return 2
+
+  KEYLOCATION="$(get_fs_value "${unlock_dataset}" keylocation)"
+  KEYFILE="${KEYLOCATION#file://}"
+  # osx-over-proxmox handover (osxpve.handover=efi|kexec): the pool keeps
+  # keylocation=prompt (its system also boots directly); the key goes to tmpfs,
+  # is loaded below, and osxpve-handover or osxpve-kexec-initrd passes it on
+  case "$(kcl_get osxpve.handover || true)" in efi|kexec) handover=1 ;; esac
+  if [ "${KEYLOCATION}" = "prompt" ] && [ -n "${handover}" ]; then
+    KEYFILE=/run/osxpve-handover/key
+    KEYLOCATION="file://${KEYFILE}"
+    HANDOVER_KEYFILE=1
+  fi
+
+  [ "$(get_fs_value "${unlock_dataset}" keystatus)" = "unavailable" ] || return 0
+  if [ "${KEYLOCATION}" = "${KEYFILE}" ] || [ -z "${KEYFILE}" ]; then
+    # keylocation=prompt: ZFSBootMenu asks by itself, a refusal needs a reason
+    is_manual_phase || zbm_refused "${unlock_dataset}" "keylocation is not file:///..., see docs/build-and-install.md"
+    is_manual_phase && return 0
     return 1
   fi
-}
-
-load_key_clevis() {
-
-  dataset_for_clevis_unlock="$1"
-  unlock_dataset="$dataset_for_clevis_unlock"
-  zdebug "Processing dataset $dataset_for_clevis_unlock"
-
-  encryption_root="$(zfs get -H -o value encryptionroot "$dataset_for_clevis_unlock" 2>/dev/null || true)"
-  if [[ -n "$encryption_root" && "$encryption_root" != "-" && "$encryption_root" != "$dataset_for_clevis_unlock" ]]; then
-    unlock_dataset="$encryption_root"
-    zdebug "Using encryption root $unlock_dataset for dataset $dataset_for_clevis_unlock"
+  if [ -f "${KEYFILE}" ]; then
+    keyfile_created_by_hook "${KEYFILE}" && zfs_load_key_check_file "${unlock_dataset}" "${KEYFILE}" && return 0
+    if ! keyfile_created_by_hook "${KEYFILE}"; then
+      is_manual_phase || zbm_refused "${unlock_dataset}" "the image already has a file ${KEYFILE}"
+      return 1
+    fi
   fi
 
-  init_hook_log
-  reset_pcr_statuses
-  CLEVIS_CHECK="$(kcl_get clevis.decrypt || true)"
-  if [[ "$CLEVIS_CHECK" == "yes" ]]; then
-    if ! unlock_dataset_clevis_allowed "${unlock_dataset}"; then
-      zdebug "Skipping clevis unlock for non-boot dataset $unlock_dataset"
-      return 2
-    fi
-    zdebug "Found dataset for clevis unlocking: $unlock_dataset"
-    KEYLOCATION="$(get_fs_value "${unlock_dataset}" keylocation)" || KEYLOCATION=
-    KEYFILE="${KEYLOCATION#file://}"
-    # osx-over-proxmox handover (osxpve.handover=efi|kexec): the pool keeps
-    # keylocation=prompt (its system also boots directly, the initramfs lies on
-    # an unencrypted ESP); the key unlocked here goes to tmpfs, the hook loads it
-    # itself (below), and osxpve-handover seals it again for the next boot (efi)
-    # or osxpve-kexec-initrd hands it to the system's initramfs in memory (kexec)
-    case "$(kcl_get osxpve.handover || true)" in efi|kexec) handover_mode=1 ;; *) handover_mode= ;; esac
-    if [ "${KEYLOCATION}" = "prompt" ] && [ -n "${handover_mode}" ]; then
-      mkdir -p /run/osxpve-handover && chmod 0700 /run/osxpve-handover
-      KEYFILE=/run/osxpve-handover/key
-      KEYLOCATION="file://${KEYFILE}"
-      HANDOVER_KEYFILE=1
-    fi
-	    if [ "${KEYLOCATION}" = "${KEYFILE}" ] || [ -z "${KEYFILE}" ]; then
-	        # That's not us
-	        zwarn "keylocation is not file while clevis unlock is set for dataset $unlock_dataset"
-	        notify_autoboot_failure "$unlock_dataset" "keylocation is not file-backed"
-	        return 0
-	    fi
-	    KEYSTATUS="$(zfs get -H -p -o value keystatus -s none "$unlock_dataset")"
-	    if [[ "$KEYSTATUS" != "unavailable" ]]; then
-	      return 0
-	    fi
-	    if [ -f "${KEYFILE}" ]; then
-	      if keyfile_created_by_hook "${KEYFILE}" && zfs_load_key_check_file "$unlock_dataset" "${KEYFILE}"; then
-	        return 0
-	      fi
-	      zwarn "Key filename $KEYLOCATION in keylocation property for dataset $unlock_dataset conflicts with existing file in ZBM. Please change it"
-	      notify_autoboot_failure "$unlock_dataset" "keylocation conflicts with existing file in ZBM"
-	      return 0
-	    fi
-	    # We suppose the keylocation has value in format file:///something/key
-	  fail_stamp="/tmp/clevis-autoboot-failed.${unlock_dataset//\//_}"
+  store="$(seal_store "${unlock_dataset}")"
+  log_hook notice "store for ${unlock_dataset}: ${store}"
 
-	        if [[ "$KEYSTATUS" == "unavailable" ]]; then
-        if is_auto_phase && [[ -e "$fail_stamp" ]]; then
-          zwarn "automatic clevis unlock already failed for $unlock_dataset in this boot"
-          return 1
-        fi
-        # Prepare the key with password for unlocking in right place
-        mkdir -p "$(dirname "$KEYFILE")"
-	CLEVIS_LOCATION="$(kcl_get clevis.store || true)"
-        CLEVIS_STORE="$(kcl_get clevis.file_location || true)"
-        if [[ -z "$CLEVIS_LOCATION" ]]; then
-          if zfs get -H -p -o value latchset.clevis:jwe -s local "$unlock_dataset" 2>/dev/null | grep -qv '^-'; then
-            CLEVIS_LOCATION="zfs"
-          elif ensure_efivarfs >/dev/null 2>&1 && has_efivar_jwe_payload_for "$unlock_dataset"; then
-            CLEVIS_LOCATION="efi"
-          elif [[ -n "$CLEVIS_STORE" && "$CLEVIS_STORE" != "-" ]]; then
-            CLEVIS_LOCATION="vfat"
-          else
-            CLEVIS_LOCATION="none"
-          fi
-        fi
-        log_hook notice "clevis JWE backend for $unlock_dataset: $CLEVIS_LOCATION"
-	if [[ "$CLEVIS_LOCATION" == "zfs" ]]; then
-          JWE="$(zfs get -H -p -o value latchset.clevis:jwe -s local "$unlock_dataset")"
-	elif [[ "$CLEVIS_LOCATION" == "efi" ]]; then
-          ensure_efivarfs || {
-            zwarn "efivarfs is unavailable"
-            return 1
-          }
-          JWE="$(read_efivar_payload_for "$unlock_dataset")"
-		elif [[ "$CLEVIS_LOCATION" == "vfat" ]]; then
-	          if [[ -n "$CLEVIS_STORE" && "$CLEVIS_STORE" != "-" ]]; then
-	            :
-	          else
-	            zwarn "clevis.file_location is empty for vfat JWE store"
-	            return 1
-	          fi
-	else
-          zwarn "no clevis JWE store is configured"
-          return 1
-	fi
-        mkdir -p "$(dirname /tmp/"$dataset_for_clevis_unlock"_clevis_temp_key)"
-	        if { [[ "$CLEVIS_LOCATION" == "efi" ]] && unlock_efi_jwe_to_file "$unlock_dataset" /tmp/"$dataset_for_clevis_unlock"_clevis_temp_key; } || \
-	           { [[ "$CLEVIS_LOCATION" == "vfat" ]] && unlock_vfat_jwe_to_file "$unlock_dataset" /tmp/"$dataset_for_clevis_unlock"_clevis_temp_key "$CLEVIS_STORE"; } || \
-	           { [[ "$CLEVIS_LOCATION" != "efi" && "$CLEVIS_LOCATION" != "vfat" ]] && clevis_decrypt_to_file "$JWE" /tmp/"$dataset_for_clevis_unlock"_clevis_temp_key && \
-	             zfs_load_key_check_file "$unlock_dataset" /tmp/"$dataset_for_clevis_unlock"_clevis_temp_key; }; then
-	          rm -f "$fail_stamp"
-	          mv /tmp/"$dataset_for_clevis_unlock"_clevis_temp_key "$KEYFILE"
-	          mark_keyfile_created "$KEYFILE"
-	          return 0
-        else
-          RESEAL=""
-          if ! is_manual_phase; then
-            if RESEAL="$(read_reseal_key_unattended "$unlock_dataset")"; then
-              rm -f "$fail_stamp"
-            else
-            : > "$fail_stamp"
-            populate_pcr_statuses "$unlock_dataset" "$CLEVIS_LOCATION" "${CLEVIS_STORE:-}" || true
-            notify_autoboot_failure "$unlock_dataset" "clevis decrypt or zfs load-key verification failed"
-            zwarn "automatic clevis unlock failed for $unlock_dataset in auto-boot mode"
-            return 1
-            fi
-          else
-            # We have autodecrypt flag set to on, however dataset can't be unlocked. Offer resealing the password
-	    if [[ "$CLEVIS_LOCATION" != "zfs" && "$CLEVIS_LOCATION" != "efi" ]]; then
-              if [[ "$CLEVIS_STORE" == "-" ]]; then
-                  # We failed. The jwe location is not correctly stored in dataset
-                  zwarn "We failed. The jwe file location is not correctly defined in commandline"
-                  notify_autoboot_failure "$unlock_dataset" "clevis.file_location is not defined for vfat backend"
-                  return 1
-              fi
-	    fi
-
-	    populate_pcr_statuses "$unlock_dataset" "$CLEVIS_LOCATION" "${CLEVIS_STORE:-}" || true
-
-            RESEAL="$(reseal_data_set "$unlock_dataset")"
-          fi
-          if [[ "$RESEAL" != "" ]]; then
-            # We are fine
-            PCR_IDS="$(kcl_get clevis.pcr_ids || printf '1,4,5,7,9')"
-            if ! seal_clevis_jwe_files "$RESEAL" "$PCR_IDS"; then
-              zwarn "Failed to create clevis TPM2 JWE for dataset $unlock_dataset"
-              if ! is_manual_phase; then
-                : > "$fail_stamp"
-              fi
-              notify_autoboot_failure "$unlock_dataset" "clevis TPM2 reseal failed"
-              echo "$RESEAL" >"$KEYFILE"
-              return 0
-            fi
-	    if [[ "$CLEVIS_LOCATION" == "zfs" ]]; then
-              zdebug "Try to store correct jwe in $unlock_dataset"
-              pool=${unlock_dataset%/*}
-              if ! with_rw_pool "$pool" store_clevis_jwe_zfs "$unlock_dataset"; then
-                zwarn "Failed to store clevis JWE in ZFS property for $unlock_dataset"
-                echo "$RESEAL" >"$KEYFILE"
-                return 0
-              fi
-              jwe_check="$(zfs get -H -p -o value latchset.clevis:jwe -s local "$unlock_dataset")"
-	    elif [[ "$CLEVIS_LOCATION" == "efi" ]]; then
-              zdebug "Try to store correct jwe in dataset-specific and generic efivars for $unlock_dataset"
-              if ! ensure_efivarfs; then
-                zwarn "efivarfs is unavailable; booting with entered key without storing clevis JWE"
-                echo "$RESEAL" >"$KEYFILE"
-                return 0
-              fi
-              mount -o rw,remount /sys/firmware/efi/efivars
-              efivar_write_rc=0
-              write_efivar_payload_for "$unlock_dataset" /tmp/clevis_zfs.jwe || efivar_write_rc=1
-              write_efivar_payload_for "$unlock_dataset" /tmp/clevis_zfs_1.jwe "_1" || efivar_write_rc=1
-              write_efivar_payload_for "$unlock_dataset" /tmp/clevis_zfs_4.jwe "_4" || efivar_write_rc=1
-              write_efivar_payload_for "$unlock_dataset" /tmp/clevis_zfs_5.jwe "_5" || efivar_write_rc=1
-              write_efivar_payload_for "$unlock_dataset" /tmp/clevis_zfs_7.jwe "_7" || efivar_write_rc=1
-              write_efivar_payload_for "$unlock_dataset" /tmp/clevis_zfs_9.jwe "_9" || efivar_write_rc=1
-              mount -o ro,remount /sys/firmware/efi/efivars
-              if [[ "$efivar_write_rc" != "0" ]]; then
-                zwarn "Failed to store one or more clevis JWE EFI variables for $unlock_dataset"
-              fi
-              jwe_check="$(read_efivar_payload_for "$unlock_dataset")"
-	    else
-              zdebug "Try to store correct jwe in dataset-specific Clevis.JWE file"
-              if ! mount_jwe_store "$CLEVIS_STORE" rw; then
-                zwarn "failed to mount clevis JWE store; booting with entered key without storing clevis JWE"
-                echo "$RESEAL" >"$KEYFILE"
-                return 0
-              fi
-              write_jwe_store_dataset_file "$unlock_dataset" /tmp/clevis_zfs.jwe
-              write_jwe_store_dataset_file "$unlock_dataset" /tmp/clevis_zfs_1.jwe "_1"
-              write_jwe_store_dataset_file "$unlock_dataset" /tmp/clevis_zfs_4.jwe "_4"
-	              write_jwe_store_dataset_file "$unlock_dataset" /tmp/clevis_zfs_5.jwe "_5"
-	              write_jwe_store_dataset_file "$unlock_dataset" /tmp/clevis_zfs_7.jwe "_7"
-	              write_jwe_store_dataset_file "$unlock_dataset" /tmp/clevis_zfs_9.jwe "_9"
-	              write_jwe_store_generic_file /tmp/clevis_zfs.jwe
-	              write_jwe_store_generic_file /tmp/clevis_zfs_1.jwe "_1"
-	              write_jwe_store_generic_file /tmp/clevis_zfs_4.jwe "_4"
-	              write_jwe_store_generic_file /tmp/clevis_zfs_5.jwe "_5"
-	              write_jwe_store_generic_file /tmp/clevis_zfs_7.jwe "_7"
-	              write_jwe_store_generic_file /tmp/clevis_zfs_9.jwe "_9"
-	              jwe_check="$(read_jwe_store_dataset_file "$unlock_dataset")"
-	              umount_jwe_store
-		    fi
-            # check if we are fine
-            if clevis_decrypt_to_file "$jwe_check" /tmp/"$dataset_for_clevis_unlock"_clevis_verify_key && \
-               zfs_load_key_check_file "$unlock_dataset" /tmp/"$dataset_for_clevis_unlock"_clevis_verify_key; then
-              rm -f /tmp/"$dataset_for_clevis_unlock"_clevis_verify_key
-              zdebug "The jwe was correctly stored in $CLEVIS_LOCATION for dataset $unlock_dataset"
-            else
-              rm -f /tmp/"$dataset_for_clevis_unlock"_clevis_verify_key
-              # We failed. The jwe is not correctly stored in dataset
-              zwarn "We failed. The jwe was not correctly stored in $CLEVIS_LOCATION for dataset $unlock_dataset"
-              echo "$RESEAL" >"$KEYFILE"
-              return 0
-	            fi
-	            echo "$RESEAL" >"$KEYFILE"
-	            mark_keyfile_created "$KEYFILE"
-	            return 0
-          else
-            # We don't want to reseal
-            return 2
-          fi
-        fi
-    else
-      zwarn "This is strange. Without our help the key is available. Probably keyfile was by mistake put into ZBM initramfs. Plese recheck ZBM configuration"
-      return 0
-    fi
-  else
-    #  That's not us
-    zdebug "Flag for automatic decryption latchset.clevis:decrypt is not set for dataset $dataset_for_clevis_unlock"
+  if [ "$(kcl_get clevis.decrypt || true)" != yes ]; then
+    can_trust=0; lines=("Automatic unlock is off (clevis.decrypt=no).")
+  elif ! zbm_have_tpm; then
+    can_trust=0; lines=("No TPM here: the passphrase is needed at every start.")
+  elif ! zbm_options_measured; then
+    can_trust=0; lines=("This firmware does not measure the boot options: an automatic unlock would not be safe.")
+  elif unseal "${unlock_dataset}" "${store}" "${WORK}/key"; then
+    mkdir -p "$(dirname "${KEYFILE}")"
+    mv "${WORK}/key" "${KEYFILE}"
+    mark_keyfile_created "${KEYFILE}"
     return 0
+  else
+    zbm_wipe "${WORK}/key"
+    read_seal "${unlock_dataset}" "${store}" "_state" >"${WORK}/old"
+    zbm_why "${WORK}/old" "$([ -n "$(read_seal "${unlock_dataset}" "${store}" "")" ] && echo 1)"
+    lines=("${ZBM_WHY[@]}")
+    rm -f "${WORK}/old"
   fi
+
+  if is_manual_phase; then
+    ui_unlock "${unlock_dataset}" "${can_trust}" check_pass "${lines[@]}" || return 2
+    pass="${UI_PASS}"
+    [ "${UI_ACTION}" = menu ] && : >/run/zbm-want-menu
+    [ "${UI_ACTION}" = trust ] || can_trust=0
+  else
+    # first start after an installation: the installer left the passphrase
+    pass="$(read_reseal_key_unattended "${unlock_dataset}")"
+    if [ -z "${pass}" ]; then
+      zbm_refused "${unlock_dataset}" "${lines[@]}"
+      return 1
+    fi
+  fi
+
+  if [ "${can_trust}" = 1 ] && ! trust "${unlock_dataset}" "${store}" "${pass}"; then
+    log_hook warn "seal for ${unlock_dataset} not stored (${store})"
+    ! is_manual_phase || { ui_print " $(ui_warn "The seal could not be stored (${store}): the next start will ask again.")"; sleep 3; }
+  fi
+  put_key "${pass}"
+  return 0
 }
 
-######################
-### end of clevis hook
-######################
-
-######################
-### Hook entry point
-######################
-
-# Source functional libraries, logging and configuration
-sources=(
-  /lib/profiling-lib.sh
-  /etc/zfsbootmenu.conf
-  /lib/zfsbootmenu-kcl.sh
-  /lib/zfsbootmenu-core.sh
-  /lib/kmsg-log-lib.sh
-  /etc/profile
-)
-
-for src in "${sources[@]}"; do
+for src in /lib/profiling-lib.sh /etc/zfsbootmenu.conf /lib/zfsbootmenu-kcl.sh \
+  /lib/zfsbootmenu-core.sh /lib/kmsg-log-lib.sh; do
   # shellcheck disable=SC1090
-  if ! source "${src}" >/dev/null 2>&1 ; then
-    echo -e "\033[0;31mWARNING: ${src} was not sourced; unable to proceed\033[0m"
-    exec /bin/bash
-  fi
+  source "${src}" >/dev/null 2>&1 || { log_hook err "${src} was not sourced"; exit 1; }
 done
+unset src
 
-unset src sources
-
-hook_dataset="${1:-${ZBM_ENCRYPTION_ROOT:-}}"
-load_key_clevis "${hook_dataset}"
+load_key_clevis "${1:-${ZBM_ENCRYPTION_ROOT:-}}"
 hook_rc=$?
 # handover mode: the pool's keylocation is prompt, so ZFSBootMenu would ask;
 # load the unlocked key from tmpfs here instead
 if [ "${hook_rc}" -eq 0 ] && [ -n "${HANDOVER_KEYFILE:-}" ] && [ -s "${KEYFILE}" ] && \
    [ "$(zfs get -H -p -o value keystatus "${unlock_dataset}" 2>/dev/null)" = "unavailable" ]; then
-  chmod 0600 "${KEYFILE}"
   zfs load-key -L "file://${KEYFILE}" "${unlock_dataset}" 2>>"${CLEVIS_HOOK_LOG}" || hook_rc=1
 fi
+# kexec_kernel starts nothing that lies outside an encryption root opened here
+[ "${hook_rc}" -ne 0 ] || printf '%s\n' "${unlock_dataset}" >>/run/zbm-unlocked
 exit "${hook_rc}"

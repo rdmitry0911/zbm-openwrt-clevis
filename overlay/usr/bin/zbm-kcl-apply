@@ -642,6 +642,8 @@ clevis_reseal_key_blockdev="$(kget clevis.reseal_key_blockdev owrt.clevis_reseal
 clevis_chat_id="$(kget clevis.CHAT_ID || true)"
 clevis_api_token="$(kget clevis.API_TOKEN || true)"
 auto_bootfs="$(kget owrt.auto_bootfs || true)"
+auto_root="$(kget owrt.auto_root || true)"
+allow_unmeasured="$(kget clevis.allow_unmeasured_options || true)"
 host_name="$(kget owrt.host clevis.host || true)"
 
 [ -n "${net_proto}" ] || net_proto=dhcp
@@ -682,8 +684,9 @@ case "${tty_login,,}" in
   0|n|no|false|off) tty_login=0 ;;
   *) tty_login=1 ;;
 esac
-autostart="$(normalize_yes_no "${autostart}" || true)"
-[ -n "${autostart}" ] || autostart=n
+[ -z "${autostart}" ] || autostart="$(normalize_yes_no "${autostart}" || true)"
+[ -n "${autostart}" ] || autostart=y
+[ "$(normalize_yes_no "${allow_unmeasured}" || true)" = y ] && allow_unmeasured=1 || allow_unmeasured=0
 if [ "${clevis_store}" = "vfat" ] && [ -z "${clevis_file_location}" ]; then
   clevis_file_location="$(default_vfat_clevis_file_location || true)"
   if [ -n "${clevis_file_location}" ]; then
@@ -875,6 +878,8 @@ write_env_file /run/zbm-runtime/kcl.env \
   ZBM_CLEVIS_CHAT_ID "${clevis_chat_id}" \
   ZBM_CLEVIS_API_TOKEN "${clevis_api_token}" \
   ZBM_AUTO_BOOTFS "${auto_bootfs}" \
+  ZBM_AUTO_ROOT "${auto_root}" \
+  ZBM_CLEVIS_ALLOW_UNMEASURED "${allow_unmeasured}" \
   ZBM_AUTOSTART "${autostart}" \
   ZBM_HOST "${host_name}"
 

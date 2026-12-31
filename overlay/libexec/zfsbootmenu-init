@@ -43,7 +43,9 @@ for src in /libexec/init.d/*; do
   zinfo "running init stage ${src}"
   # shellcheck disable=SC1090
   ZFSBOOTMENU_INITIALIZATION=yes source "${src}"
-  chmod 000 "${src}"
+  # once per boot, except the import: it also finds BOOTFS, which a manual start
+  # after a refused automatic one needs again
+  case "${src}" in */50-import-pools) ;; *) chmod 000 "${src}" ;; esac
 done
 
 unset src ZFSBOOTMENU_INITIALIZATION
@@ -77,12 +79,27 @@ if [ "${menu_timeout:-0}" -ge 0 ] && [ -n "${BOOTFS}" ]; then
           zdebug "auto boot failed to load key for ${BOOTFS}"
           exit 1
         fi
-        emergency_shell "unable to load key for $( colorize cyan "${BOOTFS}" )"
-      elif find_be_kernels "${BOOTFS}" && [ ! -e "${BASE}/active" ]; then
+        exit 1
+      fi
+      if [ "${auto_boot}" != "1" ]; then
+        import_be_cmdline "${BOOTFS}"
+        if [ -e /run/zbm-want-menu ]; then
+          rm -f /run/zbm-want-menu
+          choose_be_kernel "$( be_has_encroot "${BOOTFS}" )" || exit 1
+          kexec_kernel "${CHOSEN_KERNEL}"
+          exit 1
+        fi
+      fi
+      if find_be_kernels "${BOOTFS}" && [ ! -e "${BASE}/active" ]; then
         # Automatically select a kernel and boot it
         kexec_kernel "$( select_kernel "${BOOTFS}" )"
+        # still here: it failed and said why
+        exit 1
       elif [ "${auto_boot}" = "1" ]; then
         zdebug "auto boot failed to find kernels for ${BOOTFS}"
+        exit 1
+      else
+        ui_print "\n $( ui_warn "No kernel in /boot of ${BOOTFS}." )"
         exit 1
       fi
     fi

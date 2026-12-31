@@ -1,6 +1,8 @@
 # zbm-openwrt-clevis
 
-OpenWrt-based boot runtime for unlocking an encrypted ZFS root with `clevis` and then booting the target Linux system through a donor `ZFSBootMenu` runtime.
+OpenWrt-based boot runtime that unlocks an encrypted root with the TPM (`clevis`) and starts the Linux system on it: encrypted ZFS through a donor `ZFSBootMenu` runtime, or LUKS2 with or without LVM.
+
+The key is released only while firmware, boot loader, image and boot options are the ones you trusted last. Otherwise the machine says what changed and waits for you, over SSH or at the console.
 
 Current validated lab chain:
 
@@ -114,21 +116,20 @@ On the first boot after a UKI or `rEFInd` option change, automatic boot is
 expected to fall back to OpenWrt because the old TPM-sealed secret no longer
 matches the new PCR state.
 
-With the default `owrt.autostart=n`, log in over SSH or console and run:
+Log in over SSH or console; the unlock screen opens by itself:
 
 ```bash
-ssh -i /home/dima/.ssh/id_ed25519 -p 10039 root@127.0.0.1
-zbm-start
+ssh -i ~/.ssh/id_ed25519 -p 10039 root@127.0.0.1
 ```
 
-With `owrt.autostart=y`, a successful interactive login automatically calls
-`zbm-start` only after the background automatic decrypt/start attempt has
-finished and left `/run/zbm-autoboot.failed`. It does not bypass login and it
-does not run while `zbm-auto-boot` is still active.
+It lists what changed since the last trusted start. Enter the passphrase if the
+changes are yours: Ubuntu starts, and the next cold boot goes there without a
+question. An empty `Enter` offers boot once, boot menu, shell and reboot. With
+`owrt.autostart=n` (the lab script sets it) run `zbm-start` first.
 
-Inside the hook, answer `yes` to reseal and enter the ZFS passphrase. In the
-`ZBM` TUI, press `Enter` to boot Ubuntu. On the next cold boot with the same
-TPM state and `rEFInd` options, the path should go to Ubuntu automatically.
+The target's kernel options are read from its `/etc/kernel/cmdline`, not from
+ZFS properties. For systems on LUKS and LVM see
+[docs/build-and-install.md](docs/build-and-install.md#target-system-on-luks).
 
 For unattended first-boot reseal in the QEMU lab:
 
@@ -166,10 +167,9 @@ active image. `rEFInd` can treat them as bootable Linux images.
 
 If you put security-relevant policy into external `rEFInd` kernel command line
 parameters, read [docs/threat-model.md](docs/threat-model.md) and
-[docs/kcl-options.md](docs/kcl-options.md) first. In the currently validated
-configuration, `clevis.pcr_ids=1,4,5,7,9` covers the relevant external
-`rEFInd` `kcl`, so changing those arguments is expected to stop automatic boot
-until a new reseal is performed.
+[docs/kcl-options.md](docs/kcl-options.md) first. PCR 9 and 12 cover these options and
+are always part of the seal, so changing them stops automatic boot until you
+trust the new state.
 
 One practical bonus of this split model is that the target kernel,
 `initramfs/initrd`, and the embedded target-side decryption material all live

@@ -2,9 +2,10 @@
 
 ## Scope
 
-This package is a measured pre-boot runtime for unlocking an encrypted ZFS
-root and then booting the target operating system through a donor
-`ZFSBootMenu` runtime.
+This package is a measured pre-boot runtime that unlocks an encrypted root and
+starts the operating system on it: an encrypted ZFS root through a donor
+`ZFSBootMenu` runtime, or a LUKS2 root (with or without LVM) through
+`zbm-block-boot`.
 
 Validated chain:
 
@@ -34,7 +35,7 @@ before the manual fallback path is exposed.
 
 The design tries to protect:
 
-- the clear-text ZFS passphrase or key material
+- the clear-text passphrase or key material of the root
 - the decision whether the target system is allowed to boot automatically
 - the integrity of the measured OpenWrt UKI used as the policy runtime
 - the integrity of the TPM-sealed `JWE` used for later automatic boots
@@ -69,9 +70,9 @@ The current model trusts:
 
 It also assumes:
 
-- the target root is really encrypted with ZFS native encryption
-- the encryption root has a valid `keylocation=file://...`
-- the selected `JWE` backend is persistent across boots
+- the target root is really encrypted, with ZFS native encryption or LUKS2
+- for ZFS, the encryption root has a valid `keylocation=file://...`
+- the place of the seal is persistent across boots
 - the TPM state is preserved across boots after the first successful reseal
 
 ## Security goals
@@ -109,16 +110,48 @@ load-key -n` verification.
 An old secret bound to old PCR values should stop working after relevant boot
 changes, forcing a manual reseal.
 
-### Modified external `rEFInd` arguments
+### Modified external `rEFInd` options
 
-In the current validated configuration, `clevis.pcr_ids=1,4,5,7,9` covers the
-relevant external `rEFInd` `kcl` used to configure `zbm-openwrt-clevis`.
+The options decide who may log in (`owrt.ssh_pubkey`, `owrt.ttylogin`), so they
+must be part of the trusted state. They are, twice: `systemd-stub` measures the
+command line it receives from the loader into PCR 12, and the Linux EFI stub
+measures it into PCR 9 (`EV_EVENT_TAG`, "LOADED_IMAGE::LoadOptions"). Both PCRs
+are always part of the seal, whatever `clevis.pcr_ids` says.
 
-That means:
+This depends on the firmware offering its TPM protocol to the boot loader. The
+runtime therefore verifies it on every boot instead of assuming it: PCR 12 must
+have exactly the value that follows from `/proc/cmdline`. (With another stub and
+a kernel that has securityfs, the PCR 9 event in the TPM event log is checked
+instead.) Otherwise there is no automatic unlock and no new seal, only a start
+with the passphrase (`clevis.allow_unmeasured_options=yes` turns this off).
 
-- changing those arguments changes the measured state
-- automatic boot must stop
-- the operator must decide whether to enter the key manually and reseal again
+### Data on the disk that the encryption does not cover
+
+Some of what the boot path reads is not authenticated by the encryption. None
+of it may decide what runs:
+
+- ZFS properties, including user properties, are neither encrypted nor
+  authenticated. `org.zfsbootmenu:commandline` and `org.zfsbootmenu:rootprefix`
+  are ignored; the target's command line is `/etc/kernel/cmdline` inside the
+  boot environment. (Before, `init=/bin/sh` in a property gave a root shell
+  with the root unlocked.)
+- A boot environment, and a separate `/boot`, must belong to the encryption
+  root that was unlocked in this boot. A foreign or unencrypted dataset with
+  a prepared kernel is not started.
+- The LUKS2 header is not authenticated. The sealed key carries a hash of the
+  segments and digests and is refused for any other header. A volume without a
+  real cipher is refused.
+- For LUKS, root and `/boot` must lie on volumes unlocked in this boot, all the
+  way down the device stack. An unencrypted `/boot` is not started.
+- The saved state (what the last trusted start looked like) is not
+  authenticated either. It is only shown, never used for a decision. When the
+  SSH key option differs, the screen shows the fingerprint that is active now.
+
+### Access to the key after the hand-over
+
+`kexec` does not reset the PCRs, so the target system could unseal the key. The
+runtime extends PCR 9 right before the hand-over: from then until the next
+reboot the TPM refuses. Key files are wiped, LUKS mappings closed.
 
 ### Unauthorized access to fallback OpenWrt
 
@@ -158,36 +191,25 @@ The package does not try to solve:
 - compromise of the target operating system after control has already passed to
   the target kernel and `initramfs/initrd`
 
-## Important `kcl` caveat
+## Residual risks
 
-This package takes a large part of its policy from external `rEFInd` kernel
-command line parameters. Examples:
-
-- root password hash
-- SSH public key
-- network mode
-- `clevis` backend selection
-- Telegram notification settings
-
-That means the protection of these values depends on the PCR set you bind in
-`clevis.pcr_ids`.
-
-The validated lab often used:
-
-`clevis.pcr_ids=1,4,5,7,9`
-
-For the currently validated chain in this repository, that set is the intended
-and validated policy set. In this configuration it covers the relevant measured
-surface, including the external `rEFInd` command line used to configure the
-OpenWrt UKI runtime.
-
-Practical consequence:
-
-- changing the arguments passed by `rEFInd` changes the measured state
-- after such a change, the previously sealed secret must stop decrypting
-- automatic boot must stop working until a manual reseal is performed
-
-This is the expected protection model for the current project.
+- An older image and its old seal still work together: whoever has both the disk
+  and the machine can put them back. Images up to 0.96 have weaknesses fixed
+  later. After leaving such an image change the key (`zfs change-key`, or
+  replace the LUKS passphrase slot and `cryptsetup reencrypt`), not only the seal.
+- The seal proves the boot runtime, not the disk. Someone with the machine can put
+  in another encrypted system with a seal of its own. That does not give them your
+  key, but the system may imitate yours: the SSH host key of the started system
+  tells them apart, so do not ignore a changed one.
+- `clevis` unseals without an encrypted TPM session. With a discrete TPM chip the
+  secret can be read on its bus. A firmware TPM (fTPM, PTT) has no such bus.
+  Against that, a passphrase at every start is the only protection here:
+  `clevis.decrypt=no` for ZFS; for LUKS choose `o` (boot once).
+- dm-crypt without an integrity layer does not detect changed blocks. ZFS
+  native encryption does.
+- Option values are visible to anyone who can read the ESP: password hash,
+  Wi-Fi key, Telegram token. Being measured protects them against change, not
+  against reading.
 
 ## Why target OS updates do not force a manual unlock
 
@@ -202,31 +224,23 @@ the already protected encrypted root.
 
 ## Read-only vs read-write boundary
 
-The normal path is intended to stay read-only.
+The normal path is read-only. Writes happen only after the operator typed the
+passphrase, and only for:
 
-The package flips to read-write only in a narrow manual reseal case:
+- the seal and its state (ZFS properties, EFI variables, files, LUKS2 tokens
+  and one key slot)
+- moving the kernel options of an older installation into
+  `/etc/kernel/cmdline`, when the operator agrees
 
-- backend is `clevis.store=zfs`
-- the hook is already in manual phase
-- the operator explicitly approved reseal
-- only the refreshed `latchset.clevis:*` properties are written
-
-After that write, the pool is returned to read-only import mode.
+The filesystems on LUKS are mounted read-only and without journal replay, so
+a hibernated system is not damaged.
 
 ## Telegram notifications
 
-If `clevis.CHAT_ID` and `clevis.API_TOKEN` are present, the hook sends a
-Telegram message only on automatic unlock failure, with:
-
-- failure reason
-- hostname
-- current IP address
-- configured PCR set
-- per-PCR status
-- failed PCR list
-
-This is operational telemetry, not a security boundary. Anyone with access to
-the target chat can observe those messages.
+If `clevis.CHAT_ID` and `clevis.API_TOKEN` are present, one message is sent when
+the automatic start is refused: host, reason (names of changed options, never
+their values), and the `ssh` command. This is telemetry, not a security
+boundary: anyone in the chat reads it.
 
 ## Recommended operational policy
 
@@ -235,7 +249,6 @@ the target chat can observe those messages.
   when you actually want console access.
 - Use a single trusted SSH key through `owrt.ssh_pubkey`.
 - Treat `owrt.ttylogin=0` as an insecure debug mode.
-- Keep `clevis.pcr_ids=1,4,5,7,9` unless you are intentionally redesigning the
-  measured-boot policy and understand the consequences.
-- Rebuild, clear TPM state, do one manual reseal, and only then expect
-  automatic boot to succeed.
+- After changing the image or its options, log in once, read what changed, and
+  enter the passphrase only if those changes are yours.
+- Keep the passphrase itself; the seal is a convenience, not a backup.

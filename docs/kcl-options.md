@@ -47,11 +47,11 @@ is being recovered.
 
 - Alias: `owrt.clevis_store`
 - Values: `zfs`, `efi`, `vfat`
-- Default:
-  - if unset and `latchset.clevis:jwe` exists on the encryption root, use `zfs`
-  - otherwise fall back to `vfat`
+- Default: where a seal already exists (`zfs`, then `efi`), then `vfat` if
+  `clevis.file_location` is set, else `zfs`
 - Consumer: `zbm-kcl-apply`, `load_key` hook
-- Meaning: selects where the sealed `JWE` is stored
+- Meaning: where the seal is stored for an encrypted ZFS root. For LUKS2 the
+  seal is always in the LUKS header; this option does not apply.
 
 Current backend naming behavior:
 
@@ -85,12 +85,28 @@ the adjacent `refind_linux.conf` directory on the ESP.
 - Value format: comma-separated PCR list
 - Example: `1,4,5,7,9`
 - Default: `1,4,5,7,9`
-- Consumer: `zbm-kcl-apply`, `load_key` hook
-- Meaning: PCR set used when sealing or resealing the secret
+- Consumer: `zbm-kcl-apply`, `load_key` hook, `zbm-block-boot`
+- Meaning: PCRs used when sealing. `0,2,4,7,9,12` are always added: firmware,
+  its drivers (including the ones `rEFInd` loads), the boot loader and the UKI,
+  the Secure Boot state, and the boot options with the initramfs.
 
-For the currently validated project configuration, `1,4,5,7,9` is the intended
-set. In this chain it covers the relevant external `rEFInd` `kcl`, so changing
-those arguments must break automatic unlock until a new reseal is done.
+PCR 9 and PCR 12 cover the `rEFInd` options: the kernel's EFI stub and
+`systemd-stub` measure the command line there. Before every automatic unlock the
+runtime checks that this really happened, by computing PCR 12 from
+`/proc/cmdline`; see `clevis.allow_unmeasured_options`.
+
+### `clevis.allow_unmeasured_options`
+
+- Values: `yes`, `no`
+- Default: `no`
+- Consumer: `zbm-kcl-apply`, `load_key` hook, `zbm-block-boot`
+- Meaning: `yes` allows a seal and an automatic unlock although the firmware
+  does not measure the boot options
+
+Without the measurement somebody with the disk could add an SSH key or
+`owrt.ttylogin=0` to the options and the TPM would still release the key.
+Leave it at `no` unless you accept exactly that. With `no` such a machine
+still boots; it asks for the passphrase each time.
 
 ### `clevis.tag`
 
@@ -109,6 +125,23 @@ the generic copy, and each reseal destroys the other entry's seal. An entry
 with a tag reads its own seal first, then the generic one, then every other
 `ClevisJWE_*`; a seal made for the other entry fails its PCR policy, which does
 not count towards the TPM's dictionary-attack lockout.
+
+### Command line of the target system
+
+It is not a `kcl` option: it comes from inside the encrypted system, so that it
+is as protected as the kernel itself.
+
+- `/etc/kernel/cmdline`: the options on one or more lines, `#` starts a comment.
+  For ZFS leave out `root=`, it is derived from the boot environment.
+- LUKS/LVM without that file: `GRUB_CMDLINE_LINUX_DEFAULT` and
+  `GRUB_CMDLINE_LINUX` of `/etc/default/grub`. `root=` is added if missing.
+- ZFS without that file: `quiet loglevel=4`.
+
+The ZFS properties `org.zfsbootmenu:commandline` and
+`org.zfsbootmenu:rootprefix` are ignored: ZFS neither encrypts nor
+authenticates properties, so anyone with the disk could set them. The first
+manual start of an older installation offers to move the property's text into
+the file (one key).
 
 ### `clevis.reseal_key_fwcfg`
 
@@ -145,6 +178,18 @@ itself is not placed on the kernel command line.
 
 This is the default unattended reseal path used by
 `lab/run-qemu-multigpu-zfs.sh` when `RESEAL_KEY_FILE` is set.
+
+### `owrt.auto_root`
+
+- Value format: `UUID=...`, `LABEL=...` or `/dev/VG/LV` of the root filesystem
+- Default: empty
+- Consumer: `zbm-kcl-apply`, `zbm-start`, `zbm-block-boot`
+- Meaning: start a system from LUKS2 (LVM on LUKS, LUKS on LVM, or plain LUKS)
+  and take this root filesystem
+
+Without `owrt.auto_root` and `owrt.auto_bootfs` the disks decide: a ZFS pool is
+started as before, otherwise the first system found on an unlocked LUKS volume.
+Set it when the machine has both ZFS and LUKS, or several systems on LUKS.
 
 ### `owrt.auto_bootfs`
 
@@ -231,8 +276,7 @@ framebuffer after `kexec`.
 - Default: empty
 - Consumer: `zbm-kcl-apply`, donor `ZFSBootMenu` runtime
 - Meaning: tokenizes and appends the supplied fragment to the target Linux
-  command line after reading the selected boot environment's normal command
-  line
+  command line after reading `/etc/kernel/cmdline` of the selected system
 
 Example:
 
@@ -245,7 +289,7 @@ owrt.target_kcl_append=""console=tty0 console=ttyS0,115200n8 video=DP-1:1920x108
 - Value format: quoted full kernel command line
 - Default: empty
 - Consumer: `zbm-kcl-apply`, donor `ZFSBootMenu` runtime
-- Meaning: replaces the selected boot environment's normal command line before
+- Meaning: replaces the command line from `/etc/kernel/cmdline` before
   donor `ZFSBootMenu` appends required values such as `spl_hostid`,
   `noresume`, and the optional target console parameters above
 
@@ -295,18 +339,15 @@ fail-closed `login.sh`), not only after `zbm-kcl-setup` has run.
 ### `owrt.autostart`
 
 - Values: `y`, `n` (`yes/no`, `1/0`, `true/false`, and `on/off` are also accepted)
-- Default: `n`
-- Consumer: `zbm-kcl-apply`, `/etc/profile.d/zbm-autostart.sh`
+- Default: `y`
+- Consumer: `zbm-kcl-apply`, `zbm-auto-boot`, `/etc/profile.d/zbm-autostart.sh`
 - Meaning:
-  - `y`: after the automatic decrypt/start attempt fails and an operator logs
-    in interactively, automatically calls `zbm-start`
-  - `n`: after login, leave the operator at the OpenWrt shell
+  - `y`: start the system automatically; if that is refused, the unlock screen
+    opens right after the operator logs in
+  - `n`: do nothing automatically; `zbm-start` opens the unlock screen
 
-This does not bypass login. Use `owrt.ttylogin=0` separately only for
-debug-only local console autologin. If the background `zbm-auto-boot` pass is
-still running when the shell profile is loaded, the autostart hook waits up to
-60 seconds. It calls `zbm-start` only when that pass has left the
-`/run/zbm-autoboot.failed` marker.
+This does not bypass login. A login during the automatic start waits for it to
+finish, up to two minutes.
 
 ## Host identity and notifications
 
@@ -331,14 +372,9 @@ still running when the shell profile is loaded, the autostart hook waits up to
 - Consumer: `zbm-kcl-apply`, `load_key` hook
 - Meaning: Telegram bot token used for auto-failure notifications
 
-Telegram messages are sent only when automatic unlock fails. They include:
-
-- failure reason
-- host name
-- detected IP address
-- configured PCR set
-- per-PCR `OK/FAIL` status
-- failed PCR list
+One message is sent when the automatic start is refused: the host, what
+changed since the last trusted start, and the `ssh` command to continue. The
+same text appears on the consoles. Option values are never included.
 
 ## Networking
 

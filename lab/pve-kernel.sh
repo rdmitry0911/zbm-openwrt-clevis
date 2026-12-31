@@ -39,7 +39,8 @@ PVE_EXTRA_MODULES_DIR="${PVE_EXTRA_MODULES_DIR:-}"
 PVE_BASE_MODULES="${PVE_BASE_MODULES:-zfs spl nvme ahci xhci_pci xhci_plat_hcd usbhid hid_generic \
   hid_multitouch i2c_hid_of usb_storage uas e1000e igb ixgbe ixgbevf i40e iavf ice atlantic tg3 r8169 \
   usbnet asix ax88179_178a cdc_ether cdc_ncm rtl8150 r8152 cfg80211 mac80211 iwlwifi iwldvm iwlmvm \
-  mt7921e mt7925e rtw89_8852be rtw89_8852ce rtw88_8822ce ath11k_pci ath12k qrtr qrtr_mhi ath12k_wifi7 virtio_gpu overlay isofs nls_utf8 rndis_host ipheth ucsi_glink typec_ucsi pmic_glink_altmode qcom_battmgr ccm aes_ce_ccm gcm ghash_ce}"
+  mt7921e mt7925e rtw89_8852be rtw89_8852ce rtw88_8822ce ath11k_pci ath12k qrtr qrtr_mhi ath12k_wifi7 virtio_gpu overlay isofs nls_utf8 rndis_host ipheth ucsi_glink typec_ucsi pmic_glink_altmode qcom_battmgr ccm aes_ce_ccm gcm ghash_ce \
+  dm_mod dm_crypt xts aes_ce_blk ext4 btrfs xfs}"
 PVE_ROOT="${PVE_ROOT:-${BUILDDIR}/pve-kernel-${PVE_KREL}}"
 PVE_DTB_DIR="${PVE_DTB_DIR:-${BUILDDIR}/pve-dtbs-${PVE_LINUX_VERSION}}"
 

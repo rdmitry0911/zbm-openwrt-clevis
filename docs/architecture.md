@@ -2,6 +2,10 @@
 
 ## Motivation
 
+> The same runtime also starts systems on LUKS2 and LVM. That path is described
+> in [Systems on LUKS and LVM](#systems-on-luks-and-lvm); everything about trust,
+> options and the operator applies to both.
+
 The target problem is not just "boot encrypted ZFS" but "boot encrypted ZFS
 without giving up trust in the environment that receives the decryption key."
 
@@ -105,8 +109,8 @@ Important caveat:
 
 - security-critical policy carried in external `rEFInd` options is protected
   only by the PCRs you actually bind in `clevis.pcr_ids`
-- in the currently validated project configuration, `clevis.pcr_ids=1,4,5,7,9`
-  is the policy set that covers the relevant external `kcl`
+- PCR 9 and 12 cover the external `kcl`; they are always part of the seal, and the
+  runtime verifies on every boot that the options really were measured
 - changing `rEFInd` arguments therefore changes the measured state and must
   stop automatic boot until a new reseal is performed
 - see [threat-model.md](threat-model.md) for the exact security implication
@@ -116,8 +120,7 @@ Typical parameters passed from `rEFInd`:
 - `clevis.decrypt=yes`
 - `clevis.store=zfs|efi|vfat`
 - `clevis.file_location=DEV:DIR`
-- `clevis.pcr_ids=1,4,5,7,9`
-- `owrt.auto_bootfs=rpool/ROOT/ubuntu_iu2exh`
+- `owrt.auto_bootfs=rpool/ROOT/ubuntu_iu2exh` or `owrt.auto_root=/dev/vg/root`
 - network or Wi-Fi parameters
 - OpenWrt SSH public key and root password hash
 - optional Telegram notification parameters
@@ -171,23 +174,46 @@ The automatic instance is launched from `rc.local`. Normal OpenWrt service start
 
 ## Operator interaction
 
-The policy is intentionally strict:
+- only one instance may run at a time, automatic or manual
+- the automatic start never asks anything; if it is refused, the consoles and
+  Telegram say why, and the machine waits
+- after a login the unlock screen opens by itself. It shows only what is needed
+  to decide: what is locked and what changed since the last trusted start
 
-- only one `ZBM` instance may run at a time
-- automatic and manual entry share the same lock
-- if the operator starts `zbm-start` while the automatic instance is still running, the operator gets a warning and must try again later
-- auto mode must never stop to ask for human input
-- manual reseal happens inside the same `zbm-start -> hook -> zbm-end` path, not as a separate maintenance mode
-- `Ctrl-C` in the donor `ZBM` TUI exits back to the protected OpenWrt system
-- the old shell-escape and direct chroot shortcuts are disabled in the validated image
+```text
+ rpool/ROOT is locked
 
-The hook distinguishes auto vs manual mode by the presence of `/run/zbm-autoboot.done`:
+ Changed since the last trusted start:
+   boot options: +owrt.wifi_psk
+ Continue only if these changes are yours.
 
-- before `.done` exists, auto mode is active and interactive prompts are forbidden
-- after `.done` exists, manual mode is allowed to ask for passphrase and to reseal
-- if the automatic `zbm-start` pass returns without a handoff, `zbm-auto-boot`
-  also leaves `/run/zbm-autoboot.failed`; `owrt.autostart=y` uses that marker
-  to run `zbm-start` after the operator logs in
+ Passphrase to boot and trust this state (empty: other options):
+```
+
+The passphrase and `Enter` start the system and seal the key for this state, so
+the next start is automatic. An empty `Enter` shows the other choices, one key
+each: `t` trust, `o` boot once without trusting, `m` choose the system and
+kernel, `s` shell, `r` reboot. The complete `ZFSBootMenu` is still there:
+`zfsbootmenu` in the shell.
+
+The hook distinguishes auto vs manual mode by `/run/zbm-autoboot.done`: before
+it exists, prompts are forbidden. `/run/zbm-autoboot.failed` marks a refused
+start and opens the unlock screen after the login.
+
+## Systems on LUKS and LVM
+
+`zbm-start` hands over to `/libexec/zbm-block-boot` when `owrt.auto_root` is set,
+or when the disks hold LUKS and no ZFS pool.
+
+1. activate LVM, open every LUKS2 volume whose seal the TPM opens, activate LVM
+   again (this covers LUKS on LVM, LVM on LUKS, and both)
+2. look for a system on what was opened: `/etc`, `/boot` or the `/boot` of its
+   `/etc/fstab`; ext4, xfs, btrfs (also the `@` and `root` subvolumes)
+3. command line from `/etc/kernel/cmdline`, else `/etc/default/grub`
+4. `kexec`; mappings closed and the seal closed before it
+
+The target's initramfs opens the disk once more by itself, see
+[build-and-install.md](build-and-install.md#target-system-on-luks).
 
 ## Why target OS updates do not force a new manual unlock
 
@@ -206,14 +232,9 @@ Practical consequence:
 
 The normal boot path stays read-only as much as possible.
 
-Only one narrow path flips to read-write:
-
-- when `clevis.store=zfs`
-- when the hook has already switched to manual mode
-- when a reseal has been explicitly approved
-- only for the short write of refreshed `latchset.clevis:*` properties
-
-After the write, the pool is returned to read-only import mode.
+Writes happen only after the operator entered the passphrase: the seal, its
+state and, if agreed, `/etc/kernel/cmdline`. With `clevis.store=zfs` the pool is
+writable only for that moment.
 
 ## Naming of `efi` and `vfat` JWE storage
 
@@ -231,8 +252,8 @@ Example:
 
 That tag is then used in the stored object names:
 
-- `efi`: `ClevisJWE_<tag>`, `ClevisJWE_<tag>_1`, ...
-- `vfat`: `Clevis.<tag>.JWE`, `Clevis.<tag>.JWE_1`, ...
+- `efi`: `ClevisJWE_<tag>`, `ClevisJWE_<tag>_state`
+- `vfat`: `Clevis.<tag>.JWE`, `Clevis.<tag>.JWE_state`
 
 Read path compatibility is preserved:
 

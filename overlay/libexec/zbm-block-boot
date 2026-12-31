@@ -1,0 +1,341 @@
+#!/bin/bash
+# Boots a Linux system from LUKS2, LVM on LUKS or LUKS on LVM, with the same
+# rules as the ZFS path: the TPM opens the disk only in the trusted state, and
+# only what lies on an unlocked LUKS volume is started - kernel, initramfs and
+# the command line (/etc/kernel/cmdline, else /etc/default/grub).
+#
+# The seal is a LUKS2 token pair on a key slot of its own: "clevis" (format of
+# "clevis luks") and "zbm-state" (what the trusted start looked like).
+#
+# ZBM_MODE=auto: no prompts, exit 1 with a notice when refused.
+
+for _f in /etc/zfsbootmenu-kcl.env /run/zbm-runtime/kcl.env; do
+  # shellcheck disable=SC1090
+  [ -r "${_f}" ] && source "${_f}"
+done
+export CLEVIS_HOOK_LOG=/tmp/zbm-block-boot.log
+source /lib/zbm-ui.sh
+source /lib/zbm-tpm.sh
+source /lib/zbm-notify.sh
+umask 077
+W=/run/zbm-block
+mkdir -p "${W}"
+W="$(readlink -f "${W}")"   # /run is a link here; /proc/mounts has the real path
+: >"${CLEVIS_HOOK_LOG}"
+exec 2>>"${CLEVIS_HOOK_LOG}"
+export DM_DISABLE_UDEV=1
+auto=""
+[ "${ZBM_MODE:-manual}" = auto ] && auto=1
+
+meta() { cryptsetup luksDump --dump-json-metadata "$1"; }
+lvm_up() { lvm vgchange -ay --sysinit >&2; lvm vgmknodes >&2; }
+
+fail() {
+  if [ -n "${auto}" ]; then zbm_refused "${ZBM_AUTO_ROOT:-the encrypted disk}" "$@"
+  else ui_print "\n $(ui_warn "$1")"; shift; for l in "$@"; do ui_print " $(ui_clean "${l}")"; done; fi
+  close_all
+  exit 1
+}
+
+# --- LUKS ---
+
+mapper_name() { printf 'luks-%s' "$(cryptsetup luksUUID "$1")"; }
+
+locked_devices() {
+  local d
+  for d in $(blkid -c /dev/null -t TYPE=crypto_LUKS -o device); do
+    [ -e "/dev/mapper/$(mapper_name "${d}")" ] || printf '%s\n' "${d}"
+  done
+}
+
+# open_device DEV KEYFILE
+open_device() {
+  local name
+  name="$(mapper_name "$1")"
+  cryptsetup open --type luks --key-file "$2" "$1" "${name}" || return 1
+  # a rewritten header could declare the volume unencrypted
+  if ! cryptsetup status "${name}" | awk '$1 == "cipher:" { c = $2 } END { exit (c == "" || c ~ /null/) }'; then
+    cryptsetup close "${name}"
+    return 1
+  fi
+  printf '%s\n' "${name}" >>"${W}/opened"
+}
+
+# What the header says about the volume: ciphers, extents and the digest of the
+# volume key. The header is not authenticated, so a sealed key carries this
+# hash and is good only for the header it was made for.
+header_id() {
+  meta "$1" | jq -cS '{s: .segments, d: (.digests | map_values(del(.keyslots)))}' | sha256sum | cut -d' ' -f1
+}
+
+# the key slots of our seals, this entry's (clevis.tag) first
+seal_slots() {
+  meta "$1" | jq -r --arg t "${ZBM_CLEVIS_TAG:-}" \
+    '[.tokens[] | select(.type == "zbm-state")] | sort_by(.tag != $t) | .[].keyslots[0] // empty'
+}
+
+seal_state() {
+  meta "$1" | jq -r --arg t "${ZBM_CLEVIS_TAG:-}" \
+    '[.tokens[] | select(.type == "zbm-state" and .tag == $t)][0].state // empty' | jose b64 dec -i- -O-
+}
+
+unseal_device() {
+  local dev="$1" slot rc=1
+  for slot in $(seal_slots "${dev}"); do
+    meta "${dev}" | jq -c --arg s "${slot}" '[.tokens[] | select(.type == "clevis" and .keyslots[0] == $s)][0].jwe' \
+      | jose jwe fmt -i- -c | clevis decrypt >"${W}/key" || continue
+    [ "$(cut -d- -f2 "${W}/key")" = "$(header_id "${dev}")" ] || { log_hook warn "${dev}: LUKS header changed"; : >"${W}/header-changed"; continue; }
+    open_device "${dev}" "${W}/key" && { rc=0; break; }
+  done
+  zbm_wipe "${W}/key"
+  return "${rc}"
+}
+
+remove_tokens() { # DEV KEYSLOT
+  local id
+  for id in $(meta "$1" | jq -r --arg s "$2" '.tokens | to_entries[] | select((.value.type == "clevis" or .value.type == "zbm-state") and .value.keyslots[0] == $s) | .key'); do
+    cryptsetup token remove --token-id "${id}" "$1"
+  done
+}
+
+# trust_device DEV PASSFILE: a new slot with a sealed random key, then the old
+# seal of this entry goes. Seals and slots of others stay.
+trust_device() {
+  local dev="$1" pass="$2" old slot before rc=1
+  meta "${dev}" >"${W}/meta" || return 1
+  old="$(jq -r --arg t "${ZBM_CLEVIS_TAG:-}" '.tokens[] | select(.type == "zbm-state" and .tag == $t) | .keyslots[0] // empty' "${W}/meta")"
+  before="$(jq -c '.keyslots | keys' "${W}/meta")"
+  printf '%s-%s' "$(head -c 32 /dev/urandom | hexdump -v -e '/1 "%02x"')" "$(header_id "${dev}")" >"${W}/new"
+  # the key is random: no need for a slow key derivation
+  if cryptsetup luksAddKey --batch-mode --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+    --key-file "${pass}" "${dev}" "${W}/new"; then
+    slot="$(meta "${dev}" | jq -r --argjson b "${before}" '(.keyslots | keys) - $b | .[0]')"
+    if zbm_seal <"${W}/new" | jose jwe fmt -i- -o "${W}/jwe" && [ -s "${W}/jwe" ] &&
+      jq -c --arg s "${slot}" '{type: "clevis", keyslots: [$s], jwe: .}' "${W}/jwe" \
+        | cryptsetup token import --json-file - "${dev}" &&
+      zbm_state_now | jose b64 enc -I- | jq -Rc --arg s "${slot}" --arg t "${ZBM_CLEVIS_TAG:-}" \
+        '{type: "zbm-state", keyslots: [$s], tag: $t, state: .}' | cryptsetup token import --json-file - "${dev}"; then
+      rc=0
+      for slot in ${old}; do
+        remove_tokens "${dev}" "${slot}"
+        cryptsetup luksKillSlot --batch-mode --key-file "${W}/new" "${dev}" "${slot}"
+      done
+    else
+      remove_tokens "${dev}" "${slot}"
+      cryptsetup luksKillSlot --batch-mode --key-file "${pass}" "${dev}" "${slot}"
+    fi
+  fi
+  zbm_wipe "${W}/new"
+  rm -f "${W}/jwe" "${W}/meta"
+  return "${rc}"
+}
+
+# opens every locked device the passphrase fits
+try_pass() {
+  local d rc=1
+  printf '%s' "$1" >"${W}/pass"
+  for d in $(locked_devices); do
+    open_device "${d}" "${W}/pass" && { printf '%s\n' "${d}" >>"${W}/by-pass"; rc=0; }
+  done
+  return "${rc}"
+}
+
+# --- the system on it ---
+
+# protected dm-N: everything below it is a LUKS volume opened here
+protected() {
+  local dev="$1" name s any=""
+  name="$(cat "/sys/class/block/${dev}/dm/name")" || return 1
+  grep -qxF "${name}" "${W}/opened" && return 0
+  for s in "/sys/class/block/${dev}/slaves/"*; do
+    [ -e "${s}" ] || return 1
+    protected "${s##*/}" || return 1
+    any=1
+  done
+  [ -n "${any}" ]
+}
+
+# matches SPEC DEV(dm-N): /dev/..., UUID=, LABEL=
+matches() {
+  case "$1" in
+    UUID=*) [ "$(blkid -c /dev/null -s UUID -o value "/dev/$2")" = "${1#UUID=}" ] ;;
+    LABEL=*) [ "$(blkid -c /dev/null -s LABEL -o value "/dev/$2")" = "${1#LABEL=}" ] ;;
+    # by name: without udev /dev/mapper holds nodes of its own, not links
+    /dev/*) [ "$(dmsetup info -c --noheadings -o name "$1")" = "$(cat "/sys/class/block/$2/dm/name")" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# read-only without journal replay: the system may be hibernated
+mount_ro() {
+  local opts=ro type
+  type="$(blkid -c /dev/null -s TYPE -o value "$1")"
+  case "${type}" in
+    ext2) ;;
+    ext[34]) opts=ro,noload ;;
+    xfs) opts=ro,norecovery,nouuid ;;
+    btrfs | f2fs) ;;
+    *) return 1 ;;
+  esac
+  mkdir -p "$2"
+  mount -t "${type}" -o "${opts}" "$1" "$2"
+}
+
+list_kernels() { # ROOTDIR BOOTDIR DEV: "version|kernel|initramfs|root|dev", newest first
+  local k v i
+  for k in $(ls "$2" | grep -E '^(vmlinuz|vmlinux|Image)(-|$)' | sort -rV); do
+    v="${k#*-}"
+    for i in "initrd.img-${v}" "initramfs-${v}.img" "initrd-${v}" "initrd-${v}.img" "initrd.img"; do
+      [ -f "$2/${i}" ] && { printf '%s|%s|%s|%s|%s\n' "${v}" "$2/${k}" "$2/${i}" "$1" "$3"; break; }
+    done
+  done | awk -F'|' '/rescue/ { r = r $0 "\n"; next } { print } END { printf "%s", r }'
+}
+
+find_systems() {
+  local d dev mnt root spec b n=0
+  : >"${W}/kernels"
+  plain_boot=""
+  for d in /sys/class/block/dm-*; do
+    dev="${d##*/}"
+    [ -e "/dev/${dev}" ] && protected "${dev}" || continue
+    [ -z "${ZBM_AUTO_ROOT:-}" ] || matches "${ZBM_AUTO_ROOT}" "${dev}" || continue
+    n=$((n + 1)); mnt="${W}/mnt/${n}"
+    mount_ro "/dev/${dev}" "${mnt}" || continue
+    for root in "${mnt}" "${mnt}/@" "${mnt}/root"; do   # btrfs: Ubuntu, Fedora
+      [ -d "${root}/etc" ] && [ -d "${root}/boot" ] || continue
+      if ls "${root}/boot/" | grep -qE '^(vmlinuz|Image)'; then
+        list_kernels "${root}" "${root}/boot" "${dev}" >>"${W}/kernels"
+      elif spec="$(awk '$1 !~ /^#/ && $2 == "/boot" { print $1; exit }' "${root}/etc/fstab")" && [ -n "${spec}" ]; then
+        plain_boot=1
+        for b in /sys/class/block/dm-*; do
+          b="${b##*/}"
+          matches "${spec}" "${b}" && protected "${b}" && mount_ro "/dev/${b}" "${mnt}.boot" || continue
+          plain_boot=""
+          list_kernels "${root}" "${mnt}.boot" "${dev}" >>"${W}/kernels"
+        done
+      fi
+      break
+    done
+  done
+  [ -s "${W}/kernels" ]
+}
+
+target_cmdline() { # ROOTDIR DEV
+  local args="" uuid
+  if [ -n "${ZBM_TARGET_KCL_OVERRIDE:-}" ]; then
+    args="${ZBM_TARGET_KCL_OVERRIDE}"
+  elif [ -r "$1/etc/kernel/cmdline" ]; then
+    args="$(grep -v '^[[:space:]]*#' "$1/etc/kernel/cmdline" | tr '\n' ' ')"
+  elif [ -r "$1/etc/default/grub" ]; then
+    args="$(sed -n "s/^GRUB_CMDLINE_LINUX\(_DEFAULT\)\{0,1\}=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}[[:space:]]*$/\2/p" "$1/etc/default/grub" | tr '\n' ' ')"
+  fi
+  uuid="$(blkid -c /dev/null -s UUID -o value "/dev/$2")"
+  case " ${args} " in
+    *" root="*) ;;
+    *)
+      args="root=UUID=${uuid} ro ${args}"
+      case "$1" in */@) args="${args} rootflags=subvol=@" ;; "${W}"/mnt/[0-9]*/root) args="${args} rootflags=subvol=root" ;; esac
+      ;;
+  esac
+  args="${args}${ZBM_TARGET_CONSOLE_ROTATE:+ fbcon=rotate:${ZBM_TARGET_CONSOLE_ROTATE}}${ZBM_TARGET_CONSOLE_FONT:+ fbcon=font:${ZBM_TARGET_CONSOLE_FONT}}"
+  printf '%s' "${args}${ZBM_TARGET_FBCON_MAP:+ fbcon=map:${ZBM_TARGET_FBCON_MAP}}${ZBM_TARGET_KCL_APPEND:+ ${ZBM_TARGET_KCL_APPEND}}"
+}
+
+# closing also wipes the volume keys from the kernel's memory
+close_all() {
+  local m pass
+  zbm_wipe "${W}/pass" "${W}/key" "${W}/new"
+  for m in $(awk -v w="${W}/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r); do umount "${m}"; done
+  for pass in 1 2; do
+    lvm vgchange -an >&2
+    for m in $(cat "${W}/opened" 2>/dev/null); do [ ! -e "/dev/mapper/${m}" ] || cryptsetup close "${m}"; done
+  done
+}
+
+start() { # one line of W/kernels
+  local v kernel initrd root dev args video="" h
+  IFS='|' read -r v kernel initrd root dev <<<"$1"
+  args="$(target_cmdline "${root}" "${dev}")"
+  [ "$(uname -m)" != x86_64 ] || video=--reuse-video-type
+  [ -n "${auto}" ] || ui_print "\n Starting ${v}"
+  log_hook notice "starting ${kernel#"${W}"/} with: ${args}"
+  # shellcheck disable=SC2086
+  kexec -a ${video} -l "${kernel}" --initrd="${initrd}" --command-line="${args}" >&2 ||
+    fail "Kernel ${v} could not be loaded." "Details: ${CLEVIS_HOOK_LOG}"
+  close_all
+  zbm_seal_close || log_hook warn "could not close the TPM seal"
+  for h in /libexec/teardown.d/*; do [ -x "${h}" ] && "${h}" >&2; done
+  sync
+  kexec -e -i >&2
+  fail "Kernel ${v} could not be started. Reboot to try again." "Details: ${CLEVIS_HOOK_LOG}"
+}
+
+# --- main ---
+
+: >"${W}/opened"
+: >"${W}/by-pass"
+rm -f "${W}/header-changed"
+for m in dm-mod dm-crypt; do modprobe "${m}" 2>/dev/null || insmod "${m}"; done
+lvm_up
+for _ in $(seq 1 30); do [ -n "$(locked_devices)" ] && break; sleep 1; lvm_up; done
+devs="$(locked_devices)"
+[ -n "${devs}" ] || fail "No LUKS volume found."
+
+can_trust=1
+if [ "$(kcl_get clevis.decrypt || true)" != yes ]; then
+  can_trust=0; lines=("Automatic unlock is off (clevis.decrypt=no).")
+elif ! zbm_have_tpm; then
+  can_trust=0; lines=("No TPM here: the passphrase is needed at every start.")
+elif ! zbm_options_measured; then
+  can_trust=0; lines=("This firmware does not measure the boot options: an automatic unlock would not be safe.")
+else
+  # twice: a volume may appear inside another one (LUKS on LVM on LUKS)
+  for _ in 1 2; do
+    for d in $(locked_devices); do [ -z "$(seal_slots "${d}")" ] || unseal_device "${d}"; done
+    lvm_up
+  done
+  if [ ! -s "${W}/opened" ]; then
+    : >"${W}/old"; sealed=""
+    for d in ${devs}; do
+      [ -n "$(seal_slots "${d}")" ] || continue
+      sealed=1; seal_state "${d}" >"${W}/old"; break
+    done
+    zbm_why "${W}/old" "${sealed}"
+    lines=("${ZBM_WHY[@]}")
+    # the TPM agreed, the disk differs
+    [ ! -e "${W}/header-changed" ] || lines=("The encryption header of the disk was changed since the last trusted start." \
+      "Continue only if you did that (cryptsetup reencrypt, new header).")
+  fi
+fi
+
+action=trust
+while ! find_systems; do
+  left="$(locked_devices)"
+  if [ -s "${W}/opened" ] && [ -n "${plain_boot}" ]; then
+    fail "/boot of this system is not encrypted, so its kernel cannot be trusted." "Move /boot into the encrypted volume."
+  fi
+  [ -n "${left}" ] || fail "No system to start on the unlocked volume." \
+    "${ZBM_AUTO_ROOT:+Looked for owrt.auto_root=${ZBM_AUTO_ROOT}}"
+  [ -z "${auto}" ] || fail "${lines[@]:-The unlocked volume holds no system, others stay locked.}"
+  # shellcheck disable=SC2086
+  ui_unlock "$(echo ${left})" "${can_trust}" try_pass "${lines[@]}" || { close_all; exit 1; }
+  action="${UI_ACTION}"
+  if [ "${action}" = trust ]; then
+    while read -r d; do
+      trust_device "${d}" "${W}/pass" || { ui_print " $(ui_warn "The seal could not be stored on ${d}: the next start will ask again.")"; sleep 3; }
+    done <"${W}/by-pass"
+  fi
+  : >"${W}/by-pass"
+  zbm_wipe "${W}/pass"
+  lines=()
+  lvm_up
+  # mounts of the last look
+  for m in $(awk -v w="${W}/mnt/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r); do umount "${m}"; done
+done
+
+if [ "${action}" = menu ]; then
+  mapfile -t items < <(awk -F'|' '{ print $1 }' "${W}/kernels")
+  ui_pick "Boot" "${items[@]}" || { close_all; exit 1; }
+  start "$(sed -n "$((UI_CHOICE + 1))p" "${W}/kernels")"
+fi
+start "$(head -n 1 "${W}/kernels")"

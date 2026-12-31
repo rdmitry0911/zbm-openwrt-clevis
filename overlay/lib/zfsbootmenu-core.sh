@@ -15,6 +15,8 @@ for _zbm_runtime_env in /etc/zfsbootmenu-kcl.env /run/zbm-runtime/kcl.env; do
   [ -r "${_zbm_runtime_env}" ] && source "${_zbm_runtime_env}" >/dev/null 2>&1
 done
 unset _zbm_runtime_env
+source /lib/zbm-ui.sh
+source /lib/zbm-tpm.sh
 
 # arg1: text with color sequences
 # prints: text with color sequences removed
@@ -320,6 +322,12 @@ mount_be_boot() {
     return 0
   fi
 
+  # a kernel from outside the BE's encryption root is not the BE's kernel
+  if [ "$(zfs get -H -o value encryptionroot "${bootfs}")" != "$(zfs get -H -o value encryptionroot "${fs}")" ]; then
+    zerror "${bootfs} (/boot) is not under the encryption root of ${fs}, ignored"
+    return 1
+  fi
+
   zdebug "mounting separate boot dataset ${bootfs} at ${mnt}/boot"
   if [ "$(zfs get -H -o value mountpoint "${bootfs}")" = "legacy" ] || is_snapshot "${bootfs}" ; then
     mount -o ro -t zfs "${bootfs}" "${mnt}/boot"
@@ -402,6 +410,26 @@ kexec_kernel() {
   zdebug "fs: ${fs}, kernel: ${kernel}, initramfs: ${initramfs}"
 
   CLEAR_SCREEN=1 load_key "${fs}"
+
+  # Only what the encryption opened in this boot covers may run: a dataset next
+  # to it can be anyone's. By hand, an unencrypted system still starts, after a
+  # question.
+  local encroot
+  encroot="$( be_has_encroot "${fs}" )"
+  if [ -z "${encroot}" ] || ! grep -qsxF "${encroot}" /run/zbm-unlocked; then
+    if [ "${ZBM_AUTO_BOOT:-0}" = 1 ]; then
+      if [ "${ZBM_CLEVIS_DECRYPT:-yes}" = yes ]; then
+        zerror "${fs} is not on an encryption root unlocked in this boot, not started"
+        ( source /lib/zbm-notify.sh; zbm_refused "${fs}" "It is not protected by the unlocked encryption: it may have been replaced." )
+        return 1
+      fi
+    elif [ -z "${encroot}" ]; then
+      ui_clear
+      ui_print " $( ui_warn "${fs} is not encrypted" ): anyone with the disk could have changed it."
+      ui_print "\n $( ui_bold n ) do not start   $( ui_bold y ) start anyway"
+      [ "$( ui_key ny )" = y ] || return 1
+    fi
+  fi
 
   tput cnorm
   tput clear
@@ -500,6 +528,12 @@ kexec_kernel() {
     done
     unset tdhook
   fi
+
+  # no way back to the key: neither through the TPM nor in a file here
+  zbm_seal_close || zwarn "could not close the TPM seal"
+  for tdhook in /tmp/clevis-keyfile-created.*; do
+    [ -s "${tdhook}" ] && zbm_wipe "$( cat "${tdhook}" )"
+  done
 
   if [ -n "${handover}" ]; then
     zinfo "rebooting into ${fs} through the firmware"
@@ -1002,16 +1036,8 @@ find_root_prefix() {
   fi
   zdebug "zfsbe_mnt set to ${zfsbe_mnt}"
 
-  # Grab the root prefix from a property if possible
-  if prefix="$( zfs get -H -o value org.zfsbootmenu:rootprefix "${zfsbe_fs}" )"; then
-    if [ "${prefix}" != "-" ]; then
-      zdebug "using org.zfsbootmenu:rootprefix: ${prefix}"
-      echo "${prefix}"
-      return
-    fi
-  fi
-
-  # Try looking at os-release in BE
+  # Not from the property org.zfsbootmenu:rootprefix (not authenticated, see
+  # load_be_cmdline): os-release in BE tells
   if [ -n "${zfsbe_mnt}" ]; then
     prefix=$(
       # OS type is in ID and ID_LIKE variables; /etc supersedes /usr/lib
@@ -1075,6 +1101,16 @@ validate_cmdline_cache() {
   return 1
 }
 
+# the boot environment's /etc/kernel/cmdline on one line, without comments
+read_be_cmdline() {
+  local mnt was_mounted=""
+
+  grep -q "^${1} $( be_location "${1}" )/mnt " /proc/mounts && was_mounted=1
+  mnt="$( mount_zfs "${1}" )" || return 1
+  [ ! -r "${mnt}/etc/kernel/cmdline" ] || grep -v '^[[:space:]]*#' "${mnt}/etc/kernel/cmdline" | tr '\n' ' '
+  [ -n "${was_mounted}" ] || umount_be "${mnt}"
+}
+
 # arg1: ZFS filesystem
 # prints: kernel command line arguments
 # returns: nothing
@@ -1113,8 +1149,10 @@ load_be_cmdline() {
     zdebug "using ZBM_TARGET_KCL_OVERRIDE as command line for ${fs}"
     args="$(kcl_tokenize <<< "${ZBM_TARGET_KCL_OVERRIDE}")"
   else
-    # In all other cases, build and attempt to cache the KCL
-    args="$(read_kcl_prop "${fs}" | kcl_tokenize && exit "${PIPESTATUS[0]}" )" || args=""
+    # From inside the encrypted boot environment only. The property
+    # org.zfsbootmenu:commandline is not used: ZFS neither encrypts nor
+    # authenticates properties
+    args="$(read_be_cmdline "${fs}" | kcl_tokenize)" || args=""
     # Use a very basic default KCL if none is specified
     [ -n "${args}" ] || args="quiet loglevel=4"
   fi
@@ -2173,4 +2211,56 @@ mount_efivarfs() {
     zdebug "mounting '${efivar_location}' '${efivar_state}'"
     mount -t efivarfs efivarfs "${efivar_location}" -o "${efivar_state}"
   fi
+}
+
+# arg1: ZFS filesystem, unlocked
+# Older installations keep the kernel options in org.zfsbootmenu:commandline,
+# which is no longer read. Offers to move them into the boot environment.
+# returns: nothing
+
+import_be_cmdline() {
+  local fs prop pool
+
+  fs="${1}"
+  pool="${fs%%/*}"
+  prop="$( read_kcl_prop "${fs}" 2>/dev/null )"
+  { [ -n "${prop}" ] && [ "${prop}" != "-" ]; } || return 0
+  [ -z "$( read_be_cmdline "${fs}" )" ] || return 0
+
+  ui_clear
+  ui_print " $( ui_bold "Kernel options of ${fs}" ) are in a ZFS property, which anyone with the disk can change:\n"
+  printf '   %s\n' "$( ui_clean "${prop}" )" >"${UI_TTY}"
+  ui_yes "move them into the encrypted system (/etc/kernel/cmdline)" "start without them" || return 0
+  if set_rw_pool "${pool}" >/dev/null 2>&1 && NO_CACHE=1 load_key "${fs}" >/dev/null 2>&1 \
+    && allow_rw=1 mount_zfs "${fs}" >/dev/null; then
+    mkdir -p "$( be_location "${fs}" )/mnt/etc/kernel"
+    printf '%s\n' "${prop}" > "$( be_location "${fs}" )/mnt/etc/kernel/cmdline" || ui_print " $( ui_warn "Not written." )"
+    umount_be "$( be_location "${fs}" )/mnt"
+  else
+    ui_print " $( ui_warn "The pool could not be opened for writing; starting without these options." )"
+    sleep 4
+  fi
+  set_ro_pool "${pool}" >/dev/null 2>&1
+  NO_CACHE=1 load_key "${fs}" >/dev/null 2>&1
+}
+
+# arg1: unlocked encryption root
+# One list of every system and kernel under it; sets CHOSEN_KERNEL
+# returns: 1 for the shell
+
+choose_be_kernel() {
+  local fs line
+  local -a records items
+
+  while IFS=$'\t' read -r fs line; do
+    [ "${line}" = "/" ] && [ "$( be_has_encroot "${fs}" )" = "${1}" ] || continue
+    find_be_kernels "${fs}" >/dev/null 2>&1 || continue
+    while read -r line; do
+      records+=( "${line}" )
+      line="${line#* /boot/}"
+      items+=( "${fs##*/}   ${line%% *}" )
+    done <<<"$( awk '{ l[NR] = $0 } END { for (i = NR; i; i--) print l[i] }' "$( be_location "${fs}" )/kernels" )"
+  done <<<"$( zfs list -H -o name,mountpoint -t filesystem )"
+  ui_pick "Boot" "${items[@]}" || return 1
+  CHOSEN_KERNEL="${records[UI_CHOICE]}"
 }

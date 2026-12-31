@@ -26,7 +26,8 @@ if [ -x /usr/bin/zbm-network-up ]; then
   /usr/bin/zbm-network-up >/tmp/zbm-network-up.log 2>&1 || true
 fi
 
-case "${ZBM_AUTOSTART:-n}" in
+rm -f /run/zbm-refused
+case "${ZBM_AUTOSTART:-y}" in
   1|y|Y|yes|YES|true|TRUE|on|ON) ;;
   *)
     rm -f /run/zbm-autoboot.pending /run/zbm-autoboot.failed /run/zbm-autoboot.pid
@@ -64,6 +65,11 @@ if /usr/bin/zbm-start; then
   :
 else
   : > /run/zbm-autoboot.failed
+  if [ ! -e /run/zbm-refused ]; then
+    # shellcheck disable=SC1091
+    source /lib/zbm-ui.sh; source /lib/zbm-notify.sh
+    zbm_refused "${ZBM_AUTO_ROOT:-${ZBM_AUTO_BOOTFS:-the system}}" "It could not be started, see dmesg."
+  fi
   : > /run/zbm-progress/zbm-autoboot.failed
   printf '<4>%s\n' '[zbm-autoboot] zbm-start failed' >/dev/kmsg 2>/dev/null || true
   echo "[zbm-autoboot] zbm-start failed"

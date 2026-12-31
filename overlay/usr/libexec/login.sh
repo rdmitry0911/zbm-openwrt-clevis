@@ -24,9 +24,10 @@ fi
 # /bin/login lets an empty password in without asking: no console login while root has none (the hash from
 # owrt.root_password_hash is set by zbm-kcl-setup, too)
 if ! grep -q '^root:[^:]' /etc/shadow 2>/dev/null; then
-	echo "Console login is locked: no root password is set (owrt.root_password_hash). Press Enter to retry later."
+	echo "Console login is off (owrt.root_password_hash is not set). Use ssh."
 	sleep 3
 	exit 1
 fi
 
-exec /bin/login
+# root is the only account: ask for the password only
+exec /bin/login root

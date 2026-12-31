@@ -9,39 +9,32 @@ There are two important rules:
 
 That first fallback is not a bug. It is the point where the operator performs a manual reseal inside the normal `ZBM` lifecycle.
 
-## Manual lifecycle
+## Manual start
 
-The correct manual sequence is:
+Log in (ssh or console). The unlock screen opens by itself, says what changed
+since the last trusted start, and takes the passphrase:
 
-`login -> zbm-start -> keyload-hook / clevis -> zbm-end`
+- passphrase, `Enter`: start the system and trust this state from now on
+- empty `Enter`: other choices, one key each (`t` trust, `o` boot once,
+  `m` boot menu, `s` shell, `r` reboot)
 
-If reseal is needed, it happens inside the hook during this same pass.
+Enter the passphrase only if the listed changes are yours. If the screen says
+that nothing changed but the seal does not open, find out why first.
 
-## Automatic lifecycle
+From the shell, `zbm-start` opens the same screen and `zfsbootmenu` the full
+donor menu.
 
-The automatic lifecycle is the same path without human interaction:
+## Automatic start
 
-`boot -> zbm-auto-boot -> zbm-start -> keyload-hook / clevis -> zbm-end`
+`boot -> zbm-auto-boot -> zbm-start -> hook or zbm-block-boot -> kexec`, without
+any question. The runtime network is configured in any case, so SSH is
+available when the start is refused. The image exposes only uplink interfaces
+(`wan` and optional `wwan`), not a `lan` bridge. Per-uplink source routes let
+replies leave through the uplink the connection came in on; a hotplug hook
+refreshes them on `ifup`/`ifupdate`.
 
-If automatic unlock works, the donor runtime proceeds directly to `kexec` and the target OS boots.
-
-After applying KCL, `zbm-auto-boot` always reapplies the runtime network
-configuration, even when `owrt.autostart=n` disables automatic entry into
-`zbm-start`. It waits for an IPv4 address, a default route, link readiness, and
-gateway reachability when a gateway is configured. This keeps SSH recovery
-available for the manual path. The recovery image exposes only uplink
-interfaces (`wan` and optional `wwan`), not a `lan` bridge.
-For local services such as SSH, it installs per-uplink source routes so replies
-to connections made to the `wwan` address leave through `wwan` instead of the
-primary Ethernet route. This does not depend on `mwan3`; the recovery runtime
-uses plain OpenWrt interfaces plus explicit source-based routing for its own
-local services. A hotplug hook refreshes those routes on `wan`/`wwan`
-`ifup`/`ifupdate` events, which covers DHCP renewals and Wi-Fi links that come
-up after the first boot-time network pass.
-
-`owrt.autostart=y` is only a fallback convenience after this automatic pass has
-failed. It does not bypass login, and it calls `zbm-start` only when
-`zbm-auto-boot` has left `/run/zbm-autoboot.failed`.
+After `kexec` the TPM does not release the key until the next reboot. If the
+kernel could not be started, reboot and try again.
 
 ## Common QEMU preparation
 
@@ -92,12 +85,7 @@ ssh -i /home/dima/.ssh/id_ed25519 -p 10039 root@127.0.0.1
 zbm-start
 ```
 
-Inside the hook:
-
-1. answer `yes`
-2. enter the ZFS passphrase
-3. continue to the `ZBM` TUI
-4. press `Enter` to boot Ubuntu
+On the unlock screen enter the ZFS passphrase. Ubuntu starts.
 
 Second boot:
 
@@ -117,7 +105,7 @@ First boot:
 
 ```bash
 UKI=dist/vmlinuz-openwrt-25.12.4-x86-64-generic-zbm-clevis-imagebuilder.efi \
-REFIND_OPTIONS='rd.shell=0 console=tty0 console=ttyS0,115200n8 loglevel=8 ignore_loglevel clevis.decrypt=yes clevis.store=efi clevis.pcr_ids=1,4,5,7,9 owrt.host=zbm-lab owrt.ttylogin=0 owrt.autostart=n owrt.auto_bootfs=zbmtest/ROOT/ubuntu' \
+REFIND_OPTIONS='rd.shell=0 console=tty0 console=ttyS0,115200n8 loglevel=8 ignore_loglevel clevis.decrypt=yes clevis.store=efi owrt.host=zbm-lab owrt.ttylogin=0 owrt.autostart=n owrt.auto_bootfs=zbmtest/ROOT/ubuntu' \
   ./lab/run-qemu-multigpu-zfs.sh
 ```
 
@@ -132,7 +120,7 @@ After reseal, confirm that `efivar` storage exists:
 
 ```bash
 efivar -n 55555555-5555-5555-5555-555555555555-ClevisJWE_zbmtest_ROOT_ubuntu -p
-efivar -n 55555555-5555-5555-5555-555555555555-ClevisJWE_zbmtest_ROOT_ubuntu_1 -p
+efivar -n 55555555-5555-5555-5555-555555555555-ClevisJWE_zbmtest_ROOT_ubuntu_state -p
 ```
 
 If the active encryption root differs, replace `zbmtest_ROOT_ubuntu`
@@ -164,7 +152,7 @@ First boot:
 
 ```bash
 UKI=dist/vmlinuz-openwrt-25.12.4-x86-64-generic-zbm-clevis-imagebuilder.efi \
-REFIND_OPTIONS='rd.shell=0 console=tty0 console=ttyS0,115200n8 loglevel=8 ignore_loglevel clevis.decrypt=yes clevis.store=vfat clevis.pcr_ids=1,4,5,7,9 owrt.host=zbm-lab owrt.ttylogin=0 owrt.autostart=n owrt.auto_bootfs=zbmtest/ROOT/ubuntu' \
+REFIND_OPTIONS='rd.shell=0 console=tty0 console=ttyS0,115200n8 loglevel=8 ignore_loglevel clevis.decrypt=yes clevis.store=vfat owrt.host=zbm-lab owrt.ttylogin=0 owrt.autostart=n owrt.auto_bootfs=zbmtest/ROOT/ubuntu' \
   ./lab/run-qemu-multigpu-zfs.sh
 ```
 
@@ -187,11 +175,7 @@ umount /mnt/testvfat
 Expected files:
 
 - `Clevis.zbmtest_ROOT_ubuntu.JWE`
-- `Clevis.zbmtest_ROOT_ubuntu.JWE_1`
-- `Clevis.zbmtest_ROOT_ubuntu.JWE_4`
-- `Clevis.zbmtest_ROOT_ubuntu.JWE_5`
-- `Clevis.zbmtest_ROOT_ubuntu.JWE_7`
-- `Clevis.zbmtest_ROOT_ubuntu.JWE_9`
+- `Clevis.zbmtest_ROOT_ubuntu.JWE_state`
 
 If the active encryption root differs, replace `zbmtest_ROOT_ubuntu`
 with the sanitized encryption-root tag.
@@ -212,7 +196,7 @@ Success criteria:
 If the operator gets:
 
 ```text
-Automatic ZBM start has not finished yet. Please try again later.
+The automatic start is still running.
 ```
 
 then the automatic instance is still running. Wait until it exits and try again. This is expected and is enforced by the global `ZBM` lock.
@@ -290,13 +274,13 @@ console, run:
 zbm-start
 ```
 
-Then answer `yes` and enter the test ZFS passphrase:
+Enter the test ZFS passphrase:
 
 ```text
 zfsbootmenu
 ```
 
-Press `Enter` in the donor `ZBM` selector. The expected target kernel command
+The system starts. The expected target kernel command
 line includes:
 
 ```text

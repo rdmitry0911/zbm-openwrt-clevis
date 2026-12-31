@@ -1,6 +1,12 @@
 # JWE backends
 
-This implementation supports three storage backends for the TPM-sealed `JWE`.
+A seal is the key, encrypted by the TPM for the measured state of one trusted
+start (a `JWE` in clevis format). Next to it lies the *state*: PCR values and
+salted hashes of the boot options at that start. It only serves to tell the
+operator what changed. It is not authenticated and never opens anything.
+
+For ZFS there are three places, for LUKS2 the header itself. The per-PCR probes
+(`..._1`, `..._4`, ...) of images up to 0.96 are removed at the next reseal.
 
 ## zfs
 
@@ -11,11 +17,7 @@ Location:
 Properties:
 
 - `latchset.clevis:jwe`
-- `latchset.clevis:jwe_1`
-- `latchset.clevis:jwe_4`
-- `latchset.clevis:jwe_5`
-- `latchset.clevis:jwe_7`
-- `latchset.clevis:jwe_9`
+- `latchset.clevis:state`
 
 Behavior:
 
@@ -47,11 +49,7 @@ Example:
 Variable names for that example:
 
 - `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu`
-- `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu_1`
-- `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu_4`
-- `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu_5`
-- `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu_7`
-- `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu_9`
+- `55555555-5555-5555-5555-555555555555-ClevisJWE_rpool_ROOT_ubuntu_state`
 
 Compatibility:
 
@@ -90,20 +88,12 @@ clevis.file_location=/dev/vdb1:/clevis
 Expected files:
 
 - `Clevis.<tag>.JWE`
-- `Clevis.<tag>.JWE_1`
-- `Clevis.<tag>.JWE_4`
-- `Clevis.<tag>.JWE_5`
-- `Clevis.<tag>.JWE_7`
-- `Clevis.<tag>.JWE_9`
+- `Clevis.<tag>.JWE_state`
 
 Example for encryption root `rpool/ROOT/ubuntu`:
 
 - `Clevis.rpool_ROOT_ubuntu.JWE`
-- `Clevis.rpool_ROOT_ubuntu.JWE_1`
-- `Clevis.rpool_ROOT_ubuntu.JWE_4`
-- `Clevis.rpool_ROOT_ubuntu.JWE_5`
-- `Clevis.rpool_ROOT_ubuntu.JWE_7`
-- `Clevis.rpool_ROOT_ubuntu.JWE_9`
+- `Clevis.rpool_ROOT_ubuntu.JWE_state`
 
 Compatibility:
 
@@ -123,3 +113,18 @@ Validated result:
 
 - manual reseal created the files on the VFAT filesystem
 - next cold boot automatically reached Ubuntu
+
+## LUKS2 header
+
+Location: two tokens on a key slot of their own
+
+- `clevis`: the seal, in the format of `clevis luks bind`
+- `zbm-state`: the state, and the value of `clevis.tag`
+
+The key in that slot is random and carries a hash of the header's segments and
+digests. A sealed key is accepted only for the header it was made for, so a
+header rewritten to a weaker cipher is refused. A new trusted start adds the
+new slot first and then removes the old one. Other slots, and tokens made by
+`clevis luks bind`, are not touched.
+
+LUKS1 is not sealed (it has no tokens): the passphrase is needed every time.
