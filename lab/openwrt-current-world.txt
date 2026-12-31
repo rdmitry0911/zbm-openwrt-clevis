@@ -223,7 +223,7 @@ mc
 mkf2fs
 mtd
 mtr-nojson
-nano-plus
+nano-full
 netcat
 netifd
 nftables-json

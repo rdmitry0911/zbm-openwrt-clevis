@@ -14,8 +14,10 @@ ImageBuilder helper. The host needs:
   `awk`, `sed`, `tar`, `cpio`, `gzip`, `xz`, `rsync`, `zstd`, `patch`,
   `objcopy`, `readelf`, `autoconf`, `automake`, `libtoolize`, `pkg-config`,
   `bison`, `flex`, `fakeroot`
-- donor glibc tools under `/tmp/openwrt-zbm-rootfs`, or `HOST_TOOL_ROOTFS`
-  pointing at an equivalent rootfs
+- `apt-get`, `dpkg-deb` and the Debian archive keyring (on Ubuntu: package
+  `debian-archive-keyring`, or `DEBIAN_KEYRING=/path/to/keyring.gpg`): the
+  glibc tools come from Debian packages, unless `/tmp/openwrt-zbm-rootfs`
+  exists or `HOST_TOOL_ROOTFS` names a rootfs with them
 - `tpm_crb.ko` from the matching OpenWrt release build under
   `dist/openwrt-release-build`, or `TPM_CRB_KO=/path/to/tpm_crb.ko`
 - the target Ubuntu ZFS disk image used for the lab

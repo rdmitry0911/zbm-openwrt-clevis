@@ -157,7 +157,7 @@ The OpenWrt runtime contains:
 - `efivar` and `efivarfs` support
 - `vfat` support for file-backed `JWE` storage
 - `mc`
-- `nano-plus`
+- `nano-full`
 
 ## Automatic and manual lifecycle
 

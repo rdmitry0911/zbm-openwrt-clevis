@@ -149,7 +149,7 @@ Current runtime quality-of-life additions in the validated image:
 - `dosfstools`, `e2fsprogs`, `f2fs-tools`, `btrfs-progs`, `lvm2`
 - `nvme-cli`, `smartmontools`, `hdparm`, `swap-utils`
 - `mc`
-- `nano-plus`
+- `nano-full`
 
 Current operator interaction in the donor `ZBM` runtime:
 

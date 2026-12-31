@@ -1023,6 +1023,7 @@ validate_rootfs() {
     "/lib/zbm-ui.sh" \
     "/lib/zbm-tpm.sh" \
     "/lib/zbm-notify.sh" \
+    "/lib/zbm-disks.sh" \
     "/usr/bin/tpm2_eventlog" \
     "/usr/bin/tpm2_pcrextend" \
     "/usr/bin/hexdump" \
