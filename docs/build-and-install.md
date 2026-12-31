@@ -150,7 +150,8 @@ Works with LVM on LUKS, LUKS on LVM, and LUKS alone. Requirements:
 - LUKS2 (`cryptsetup convert --type luks2` upgrades LUKS1; it needs the volume
   closed and a header backup). LUKS1 also starts, but asks every time.
 - `/boot` on the encrypted volume, on the root filesystem or on a volume of its
-  own there. An unencrypted `/boot` is refused.
+  own there. With an unencrypted `/boot` the system starts only by hand and gets
+  no automatic unlock.
 - a key of its own for the target's initramfs, which opens the disk a second
   time after the hand-over. Without it the system asks for the passphrase again.
   The key file lies only inside the encrypted volume. For Debian and Ubuntu:

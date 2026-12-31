@@ -137,7 +137,7 @@ of it may decide what runs:
   with the root unlocked.)
 - A boot environment, and a separate `/boot`, must belong to the encryption
   root that was unlocked in this boot. A foreign or unencrypted dataset with
-  a prepared kernel is not started.
+  a prepared kernel is not started automatically.
 - The LUKS2 header is not authenticated. The sealed key carries a hash of the
   segments and digests and is refused for any other header. A volume without a
   real cipher is refused.
@@ -146,7 +146,11 @@ of it may decide what runs:
   only among the encrypted ones, and on btrfs not a read-only subvolume or one with
   `snapshot` in its path. If an old system must not start, delete it or name the right one in the options.
 - For LUKS, root and `/boot` must lie on volumes unlocked in this boot, all the
-  way down the device stack. An unencrypted `/boot` is not started.
+  way down the device stack. Anything else starts only by hand, marked as not
+  encrypted, or in an entry with `clevis.decrypt=no`, where nothing is unlocked
+  automatically. Neither gets a seal, and the TPM seal is closed before them, too.
+  In such an entry a planted unencrypted system can start in place of yours: do
+  not type a passphrase into a system that was not expected to ask.
 - The saved state (what the last trusted start looked like) is not
   authenticated either. It is only shown, never used for a decision. When the
   SSH key option differs, the screen shows the fingerprint that is active now.

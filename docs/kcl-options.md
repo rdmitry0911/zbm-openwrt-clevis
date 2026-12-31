@@ -29,7 +29,9 @@ owrt.ssh_pubkey=""ssh-ed25519 AAAAC3... comment""
 - Values: `yes`, `no`
 - Default: `yes`
 - Consumer: `zbm-kcl-apply`, `load_key` hook
-- Meaning: enables the `clevis`-based automatic unlock path
+- Meaning: enables the `clevis`-based automatic unlock path. With `no` nothing is
+  unlocked automatically; only then an unencrypted system may start without an
+  operator, see [architecture.md](architecture.md#systems-that-are-not-encrypted)
 
 This is a global enable switch, not a dataset wildcard. When it is `yes`, the
 hook will handle only:

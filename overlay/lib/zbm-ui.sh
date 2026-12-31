@@ -127,8 +127,8 @@ ui_pick() {
 # The unlock screen: ui_unlock NAME CAN_TRUST CHECK_FUNCTION [LINE...]
 # CHECK_FUNCTION gets the passphrase and tells whether it opens NAME.
 # Sets UI_PASS and UI_ACTION: trust (unlock, remember this boot), once, menu.
-# Returns 1 for the shell. With UI_OTHER set "a" is offered, too: UI_ACTION=other
-# and 1, no passphrase asked.
+# Returns 1 for the shell. UI_OTHER and UI_PLAIN offer to look elsewhere: 1, too, with
+# UI_ACTION=other or plain, no passphrase asked.
 ui_unlock() {
   local name="$1" can_trust="$2" check="$3" line prompt action
   local -a rows
@@ -157,7 +157,8 @@ ui_unlock() {
       ui_print ""
       rows=("o Boot once, without trusting this state" "m Choose the system and kernel")
       [ "${can_trust}" != 1 ] || rows=("t Boot and trust this state" "${rows[@]}")
-      [ -z "${UI_OTHER:-}" ] || rows+=("a Unlock another system")
+      [ -z "${UI_PLAIN:-}" ] || rows+=("p Systems that are not encrypted")
+      [ -z "${UI_OTHER:-}" ] || rows+=("a Another pool or LUKS")
       UI_NOTE="" _ui_list "" "${rows[@]}" "s Shell" "r Reboot"
       ui_print ""
       case "${UI_ROW}" in
@@ -165,6 +166,7 @@ ui_unlock() {
         o) action=once ;;
         m) action=menu ;;
         a) UI_ACTION=other; return 1 ;;
+        p) UI_ACTION=plain; return 1 ;;
         r) sync; reboot -f; return 1 ;;
         *) return 1 ;;
       esac

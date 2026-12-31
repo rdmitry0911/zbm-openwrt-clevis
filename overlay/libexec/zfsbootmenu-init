@@ -87,7 +87,7 @@ if [ -z "${BOOTFS}" ] && [ "${menu_timeout:-0}" -ge 0 ]; then
 fi
 
 # is there anything else to unlock? then the unlock screen offers it
-if [ "${auto_boot}" != "1" ] && { have_luks || [ "$( list_systems | while read -r fs; do be_has_encroot "${fs}"; done | sort -u | wc -l )" -gt 1 ]; }; then
+if [ "${auto_boot}" != "1" ] && { outside_zfs || [ "$( list_systems | while read -r fs; do be_has_encroot "${fs}"; done | sort -u | wc -l )" -gt 1 ]; }; then
   export UI_OTHER=1
 fi
 

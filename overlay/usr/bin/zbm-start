@@ -55,17 +55,25 @@ if [ -r /run/zbm-runtime/kcl.env ]; then
   source /run/zbm-runtime/kcl.env
 fi
 
-# ZFS or LUKS/LVM: what the options name, else what the disks hold
+# shellcheck disable=SC1091
+source /lib/zbm-disks.sh
+
+# in the pools or outside: what the options name, else what the disks hold
 system_kind() {
-  local _
+  local i
   [ -z "${ZBM_AUTO_ROOT:-}" ] || { echo block; return; }
-  for _ in $(seq 1 30); do
+  for i in $(seq 1 30); do
     [ -z "$(blkid -c /dev/null -t TYPE=zfs_member -o device)" ] || { echo zfs; return; }
-    if [ -z "${ZBM_AUTO_BOOTFS:-}" ] && [ -n "$(blkid -c /dev/null -t TYPE=crypto_LUKS -o device)" ]; then echo block; return; fi
+    if [ -z "${ZBM_AUTO_BOOTFS:-}" ]; then
+      ! have_luks || { echo block; return; }
+      # unencrypted ones; without an operator only after a slower disk had its chance
+      if outside_zfs && { [ "${mode}" != auto ] || { auto_plain && [ "${i}" -gt 5 ]; }; }; then echo block; return; fi
+    fi
     sleep 1
   done
   echo none
 }
+
 start_block() {
   UI_OTHER=""
   [ "${mode}" = auto ] || [ -z "$(blkid -c /dev/null -t TYPE=zfs_member -o device)" ] || UI_OTHER=1
@@ -89,8 +97,11 @@ kind="$(system_kind)"
 if [ "${kind}" = none ]; then
   # shellcheck disable=SC1091
   source /lib/zbm-ui.sh; source /lib/zbm-notify.sh
-  if [ "${mode}" = auto ]; then zbm_refused "${ZBM_AUTO_BOOTFS:-the system}" "No ZFS pool or LUKS volume found on the disks."
-  else ui_print " $(ui_warn "No ZFS pool or LUKS volume found on the disks.")"; fi
+  if [ "${mode}" = auto ]; then
+    why="No disk with a system found."
+    ! outside_zfs || why="Nothing encrypted found. Other systems start by hand, or with clevis.decrypt=no."
+    zbm_refused "${ZBM_AUTO_BOOTFS:-the system}" "${why}"
+  else ui_print " $(ui_warn "No disk with a system found.")"; fi
   exit 1
 fi
 # 3: not here - no system in the pools, or the operator wants the other kind

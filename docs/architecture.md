@@ -204,8 +204,8 @@ choices:
 
 Every list works the same way: arrows (also `Home`, `End`, `PgUp`, `PgDn`) and
 `Enter`, `Left` or `Esc` to go back. The digit or letter in front of a row
-chooses it at once; it also works on terminals that do not send arrow keys. The complete `ZFSBootMenu` is still there:
-`zfsbootmenu` in the shell.
+chooses it at once; it also works on terminals that do not send arrow keys.
+The complete `ZFSBootMenu` is still there: `zfsbootmenu` in the shell.
 
 The hook distinguishes auto vs manual mode by `/run/zbm-autoboot.done`: before
 it exists, prompts are forbidden. `/run/zbm-autoboot.failed` marks a refused
@@ -229,8 +229,9 @@ seal. A pool with `bootfs` goes before LUKS. If several pools have `bootfs`, the
 first pool by name wins: set `owrt.auto_bootfs`.
 
 Below the systems the list has rows for snapshots, for unlocking further LUKS
-volumes, and for another pool or LUKS. A system that cannot be started is named there with the reason
-(`/boot` not encrypted, or on a volume that is still locked).
+volumes, for systems that are not encrypted, and for another pool or LUKS. A
+system that is not offered is named there with the reason (`/boot` not encrypted,
+or on a volume that is still locked).
 
 - **Kernels of a shared `/boot`** are offered only with the root that has their
   modules.
@@ -245,6 +246,23 @@ volumes, and for another pool or LUKS. A system that cannot be started is named 
   that contains snapshots or thin pools is no obstacle for its normal volumes.
 - **btrfs on several devices** starts only if all of them are unlocked LUKS
   volumes.
+
+## Systems that are not encrypted
+
+They start, too: ZFS without encryption, and ext4, xfs, f2fs, btrfs or LVM without
+LUKS, with `/boot` on the root, on a partition of its own or on the ESP. A LUKS
+root with an open `/boot`, the usual result of a distribution's installer, belongs
+here as well: its kernel can be replaced by anyone with the disk.
+
+- **By hand**: directly, if the disks hold nothing encrypted; otherwise through
+  the row "Systems that are not encrypted". They are marked in the list.
+- **Automatically**: only with `clevis.decrypt=no` in the options. On a machine
+  that also has LUKS volumes `owrt.auto_root` must name the system.
+
+Nothing is sealed for them, and a choice is not remembered: with several, set
+`owrt.auto_root` or `owrt.auto_bootfs`. For one machine with both kinds, give
+each its own `rEFInd` entry. Until the operator asks for them, their filesystems
+are not mounted at all.
 
 ## Systems on LUKS and LVM
 

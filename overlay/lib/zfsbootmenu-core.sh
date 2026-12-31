@@ -17,6 +17,7 @@ done
 unset _zbm_runtime_env
 source /lib/zbm-ui.sh
 source /lib/zbm-tpm.sh
+source /lib/zbm-disks.sh
 
 # arg1: text with color sequences
 # prints: text with color sequences removed
@@ -423,12 +424,13 @@ kexec_kernel() {
   encroot="$( be_has_encroot "${fs}" )"
   if [ -z "${encroot}" ] || ! grep -qsxF "${encroot}" /run/zbm-unlocked; then
     if [ "${ZBM_AUTO_BOOT:-0}" = 1 ]; then
-      if [ "${ZBM_CLEVIS_DECRYPT:-yes}" = yes ]; then
+      if ! auto_plain; then
         zerror "${fs} is not on an encryption root unlocked in this boot, not started"
-        ( source /lib/zbm-notify.sh; zbm_refused "${fs}" "It is not protected by the unlocked encryption: it may have been replaced." )
+        ( source /lib/zbm-notify.sh; zbm_refused "${fs}" "It is not protected by the unlocked encryption: it may have been replaced." \
+          "$( [ -n "${encroot}" ] || echo "Unencrypted systems start by hand, or with clevis.decrypt=no." )" )
         return 1
       fi
-    elif [ -z "${encroot}" ]; then
+    elif [ -z "${encroot}" ] && [ "${ZBM_PLAIN_OK:-}" != "${fs}" ]; then
       ui_clear
       ui_print " $( ui_warn "${fs} is not encrypted" ): anyone with the disk could have changed it."
       ui_print ""
@@ -2267,11 +2269,9 @@ luks_default() {
   return 1
 }
 
-have_luks() { blkid -c /dev/null -t TYPE=crypto_LUKS -o device | grep -qv '^/dev/zd'; }
-
 # Which system to unlock, for when neither the options nor the pool say it.
 # arg1: "ask" to list them in any case
-# Sets BOOTFS. returns: 1 for the shell, 3 to look on LUKS volumes, 4 undecided
+# Sets BOOTFS. returns: 1 for the shell, 3 to look outside ZFS, 4 undecided
 
 choose_system() {
   local -a systems items
@@ -2280,7 +2280,7 @@ choose_system() {
   mapfile -t systems < <( list_systems )
   if [ "${1}" != ask ]; then
     if [ "${#systems[@]}" -eq 0 ]; then
-      have_luks && return 3
+      outside_zfs && return 3
       return 4
     elif [ "${#systems[@]}" -eq 1 ]; then
       BOOTFS="${systems[0]}"
@@ -2297,12 +2297,14 @@ choose_system() {
       *) items+=( "${fs}  (not encrypted)" ) ;;
     esac
   done
-  if have_luks; then items+=( "Systems on LUKS" ); fi
+  if outside_zfs; then items+=( "Systems outside ZFS" ); fi
   local title="Boot which system"
   [ "${1}" = ask ] || title="${title} (also from now on)"
   UI_EXTRA="" ui_pick "${title}" "${items[@]}" || return 1
   [ "${UI_CHOICE}" -lt "${#systems[@]}" ] || return 3
   BOOTFS="${systems[UI_CHOICE]}"
+  # the list said what it is
+  ZBM_PLAIN_OK="${BOOTFS}"
 }
 
 # arg1: snapshot of a boot environment
@@ -2354,16 +2356,17 @@ clone_be() {
   CLONED_BE="${target}"
 }
 
-# arg1: unlocked encryption root
+# arg1: unlocked encryption root; empty: the systems without encryption
 # One list of every system and kernel under it, the preferred one first, and one of
 # their snapshots; sets CHOSEN_KERNEL
 # returns: 1 for the shell, 5 for another system (offered with UI_OTHER)
 
 choose_be_kernel() {
-  local fs line root def snaps note
+  local fs line root def snaps note plain
   local -a systems records items snapshots shown
 
   root="${1}"
+  plain="$( [ -n "${root}" ] || echo "  (not encrypted)" )"
   while read -r fs; do
     [ -n "${fs}" ] && [ "$( be_has_encroot "${fs}" )" = "${root}" ] || continue
     find_be_kernels "${fs}" >/dev/null 2>&1 || continue
@@ -2372,7 +2375,7 @@ choose_be_kernel() {
     while read -r line; do
       records+=( "${line}" )
       line="${line#* /boot/}"; line="${line%% *}"
-      items+=( "${fs#"${root}"/}  ${line#vmlinu[xz]-}" )
+      items+=( "${fs#"${root}"/}  ${line#vmlinu[xz]-}${plain}" )
     done <<<"$( echo "${def}"; tac "$( be_location "${fs}" )/kernels" | grep -vxF "${def}" )"
   done <<<"$( echo "${BOOTFS}"; list_systems | grep -vxF "${BOOTFS}" )"
 
@@ -2380,7 +2383,7 @@ choose_be_kernel() {
     for fs in "${systems[@]}"; do
       [ "${line%@*}" != "${fs}" ] || snapshots+=( "${line}" )
     done
-  done <<<"$( zfs list -H -o name -t snapshot -S creation -r "${root}" 2>/dev/null )"
+  done <<<"$( zfs list -H -o name -t snapshot -S creation -r ${root:+"${root}"} 2>/dev/null )"
 
   note=""
   snaps=""
@@ -2396,6 +2399,7 @@ choose_be_kernel() {
         z) snaps=1; continue ;;
       esac
       CHOSEN_KERNEL="${records[UI_CHOICE]}"
+      ZBM_PLAIN_OK="${CHOSEN_KERNEL%% *}"
       return 0
     fi
     UI_EXTRA="b Back" ui_pick "${note:-Boot a copy of a snapshot (the original stays)}" "${shown[@]}" || return 1
@@ -2408,6 +2412,7 @@ choose_be_kernel() {
       note="${line##*/} could not be copied"
     else
       BOOTFS="${CLONED_BE}"
+      ZBM_PLAIN_OK="${CLONED_BE}"
       CHOSEN_KERNEL="$( select_kernel "${CLONED_BE}" )"
       return 0
     fi
