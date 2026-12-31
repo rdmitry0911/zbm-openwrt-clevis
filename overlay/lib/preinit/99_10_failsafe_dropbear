@@ -1,0 +1,1 @@
+# zbm-openwrt-clevis: no failsafe mode, see 30_failsafe_wait (OpenWrt starts an ssh server on 192.168.1.1 here)

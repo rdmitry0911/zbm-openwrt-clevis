@@ -53,6 +53,12 @@ The output path can still be overridden explicitly:
 UKI=/path/to/vmlinuz-custom-openwrt-zbm-clevis.efi ./lab/build-openwrt-imagebuilder-uki.sh
 ```
 
+Before an image goes out, check that nobody gets in without a login:
+
+```bash
+./lab/test-early-access.py dist/vmlinuz-openwrt-25.12.4-x86-64-generic-zbm-clevis-imagebuilder.efi
+```
+
 ## Legacy build flow
 
 The legacy full-source OpenWrt builder is still available for reference:

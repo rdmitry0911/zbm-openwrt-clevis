@@ -1,0 +1,16 @@
+# zbm-openwrt-clevis: no root without a password, from the first process on.
+# OpenWrt ships an empty root password. dropbear (rc.d S19dropbear, before
+# S19zbm-kcl-setup) takes it, so ssh let anyone in: for some seconds of every
+# start, and for good without owrt.root_password_hash. "*" is no valid hash;
+# zbm-kcl-setup writes the real one. Keys (owrt.ssh_pubkey) are not affected.
+
+lock_root() {
+	local tmp=/etc/shadow.preinit
+	if ( umask 077; sed 's/^root::/root:*:/' /etc/shadow > "$tmp" ) && [ -s "$tmp" ]; then
+		mv "$tmp" /etc/shadow
+	else
+		echo 'root:*:0:0:99999:7:::' > /etc/shadow
+	fi
+}
+
+boot_hook_add preinit_main lock_root

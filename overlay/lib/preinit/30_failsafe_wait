@@ -1,0 +1,14 @@
+# zbm-openwrt-clevis: no failsafe mode (replaces OpenWrt's file of this name).
+# OpenWrt asks "Press the [f] key" on the console, and a button or failsafe=
+# in the options does the same; it then gives a root shell without a password.
+# The TPM unseals the pool key for anyone who is root in this image. The
+# question for the debug level went with it.
+# Rescue: the passphrase screen after the login, or ssh.
+
+failsafe_wait() {
+	FAILSAFE=
+	export FAILSAFE
+	rm -f /tmp/failsafe /tmp/failsafe_button /tmp/.failsafe
+}
+
+boot_hook_add preinit_main failsafe_wait

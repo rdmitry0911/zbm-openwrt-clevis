@@ -1,0 +1,1 @@
+# zbm-openwrt-clevis: no failsafe mode, see 30_failsafe_wait (OpenWrt starts "ash --login" on every console here)

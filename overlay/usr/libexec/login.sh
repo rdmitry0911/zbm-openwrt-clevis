@@ -21,9 +21,9 @@ if [ -e /run/zbm-progress/zbm-kcl-setup.done ] && [ "$(uci -q get system.@system
 	exec /bin/login -f root
 fi
 
-# /bin/login lets an empty password in without asking: no console login while root has none (the hash from
-# owrt.root_password_hash is set by zbm-kcl-setup, too)
-if ! grep -q '^root:[^:]' /etc/shadow 2>/dev/null; then
+# /bin/login lets an empty password in without asking: no console login while root has none or is locked ("*",
+# lib/preinit/05_lock_root). The hash from owrt.root_password_hash is set by zbm-kcl-setup, too
+if ! grep -q '^root:[^:*!]' /etc/shadow 2>/dev/null; then
 	echo "Console login is off (owrt.root_password_hash is not set). Use ssh."
 	sleep 3
 	exit 1

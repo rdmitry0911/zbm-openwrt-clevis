@@ -1122,6 +1122,19 @@ validate_rootfs() {
     missing=1
   fi
 
+  # ssh takes an empty root password; it starts before zbm-kcl-setup has set one
+  if ! grep -qs '^boot_hook_add preinit_main lock_root' "${rootdir}/lib/preinit/05_lock_root"; then
+    printf 'root is not locked before the services start (lib/preinit/05_lock_root)\n' >&2
+    missing=1
+  fi
+
+  # OpenWrt's failsafe mode (key f early in the boot) is a root shell without a password
+  if ! grep -qs 'no failsafe mode' "${rootdir}/lib/preinit/30_failsafe_wait" ||
+     grep -RqsE '^[^#]*(ash --login|fs_wait_for_key|dropbear|boot_hook_add failsafe .*(shell|dropbear))' "${rootdir}/lib/preinit"; then
+    printf 'failsafe mode is not disabled (lib/preinit)\n' >&2
+    missing=1
+  fi
+
   if ! grep -Rqs 'owrt.autostart' "${rootdir}/usr/bin/zbm-kcl-apply"; then
     printf 'missing login autostart KCL support in zbm-kcl-apply\n' >&2
     missing=1

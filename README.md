@@ -61,6 +61,7 @@ The result is a split design:
 - [lab/create-ubuntu-zfs-target.sh](lab/create-ubuntu-zfs-target.sh): local encrypted ZFS target disk creator
 - [lab/run-qemu-multigpu-zfs.sh](lab/run-qemu-multigpu-zfs.sh): current QEMU + OVMF + swtpm harness
 - [lab/test-tpm-lib.sh](lab/test-tpm-lib.sh): tests of the measured-state logic, no TPM needed
+- [lab/test-early-access.py](lab/test-early-access.py): boots an image in QEMU; no shell by `f` or `failsafe=`, no `ssh` without a password
 - [hooks/load_key_zfs_clevis_hook.sh](hooks/load_key_zfs_clevis_hook.sh): current `clevis` load-key hook
 
 ## Quick start
