@@ -2286,9 +2286,9 @@ choose_system() {
       BOOTFS="${systems[0]}"
       return 0
     fi
-    if [ "${ZBM_AUTO_BOOT:-0}" = 1 ]; then
-      if luks_default; then return 3; else return 4; fi
-    fi
+    # ZBM_OTHER: the operator has just come from that system to see the others
+    if [ -z "${ZBM_OTHER:-}" ] && luks_default; then return 3; fi
+    [ "${ZBM_AUTO_BOOT:-0}" != 1 ] || return 4
   fi
   for fs in "${systems[@]}"; do
     case "$( zfs get -H -o value keystatus "${fs}" )" in

@@ -490,10 +490,18 @@ start() { # one line of W/kernels
 # --- main ---
 
 lines=()
+for m in dm-mod dm-crypt; do modprobe "${m}" 2>/dev/null || insmod "${m}"; done
+# Volumes must not stay open behind an operator whose connection broke; nor may
+# a killed run leave some: they would look like volumes that are not encrypted.
+trap 'close_all; exit 1' HUP TERM
+if [ -s "${W}/opened" ] && ! kill -0 "$(cat "${W}/pid" 2>/dev/null)" 2>/dev/null; then
+  lvm_up   # its volume groups, for close_all
+  close_all
+fi
+printf '%s\n' "$$" >"${W}/pid"
 : >"${W}/opened"
 : >"${W}/by-pass"
 rm -f "${W}/header-changed"
-for m in dm-mod dm-crypt; do modprobe "${m}" 2>/dev/null || insmod "${m}"; done
 lvm_up
 # does owrt.auto_root name a volume outside LUKS?
 named_plain() {

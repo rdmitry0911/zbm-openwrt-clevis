@@ -109,7 +109,7 @@ while :; do
   rc=0
   "start_${kind}" || rc=$?
   [ "${rc}" -eq 3 ] || break
-  if [ "${kind}" = zfs ]; then kind=block; else kind=zfs; fi
+  if [ "${kind}" = zfs ]; then kind=block; else kind=zfs; export ZBM_OTHER=1; fi
 done
 [ "${rc}" -eq 0 ] || exit "${rc}"
 : > /run/zbm-progress/zbm-start.returned
