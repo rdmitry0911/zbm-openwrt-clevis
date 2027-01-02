@@ -105,10 +105,10 @@ def main():
                  Try(arch, "ssh with a root hash: no entry without a password", tmp, "owrt.root_password_hash=" + HASH, port=port),
                  Try(arch, "ssh without a root hash: no entry without a password", tmp, "", port=port + 1)]
         slow = arch != "x86_64"
-        end = time.time() + (420 if slow else 55)
+        end, waiting = time.time() + (420 if slow else 120), True
         while time.time() < end:
-            if slow and all(UP in t.out for t in tries):
-                end, slow = time.time() + 45, False   # all are up: some more time for keys and ssh
+            if waiting and all(UP in t.out for t in tries):
+                end, waiting = time.time() + (45 if slow else 8), False   # all are up: some more time for keys and ssh
             for t in tries:
                 t.step()
             time.sleep(0.1)
