@@ -10,6 +10,7 @@ cryptsetup
 dnsmasq
 dosfstools
 dropbear
+chattr
 e2fsprogs
 efibootmgr
 efivar
