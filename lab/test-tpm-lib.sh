@@ -39,4 +39,10 @@ check "options other than the measured ones are refused" '! lib zbm_options_meas
 boot 'a=1'; printf '%064d\n' 0 >"${T}/pcr/12"
 check "a firmware without TPM support is refused" '! lib zbm_options_measured'
 check "... unless the owner accepts it" 'ZBM_CLEVIS_ALLOW_UNMEASURED=1 lib zbm_options_measured'
+why() { zbm_why "$@"; printf '%s\n' "${ZBM_WHY[@]}"; }
+echo >"${T}/empty"
+check "a seal of an older image is called that" 'lib why "${T}/empty" 1 | grep -q "sealed by an older image"'
+check "... and without a state file too" 'lib why "${T}/none" 1 | grep -q "sealed by an older image"'
+boot 'a=1'; lib zbm_state_now >"${T}/state"
+check "a seal that does not open at the same boot is named" 'lib why "${T}/state" 1 | grep -q "^Nothing changed"'
 exit "${failed}"

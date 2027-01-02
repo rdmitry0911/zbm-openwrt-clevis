@@ -163,7 +163,7 @@ zbm_why() {
   ZBM_WHY=()
   if [ -z "$2" ]; then
     ZBM_WHY=("No trusted start is stored yet.")
-  elif [ ! -s "$1" ]; then
+  elif ! grep -q '^pcr ' "$1" 2>/dev/null; then
     ZBM_WHY=("This start differs from the trusted one (sealed by an older image, no details).")
   else
     diff="$(zbm_state_diff "$1")"
